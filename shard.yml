@@ -1,0 +1,13 @@
+name: lsm
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Embedded pure-Crystal Log-Structured Merge-Tree (LSM) key-value storage engine
+  with CRC32 Write-Ahead Log, Zstd-compressed SSTables, Bloom filters, bounded
+  LRU block cache, atomic MANIFEST recovery, MVCC snapshots, and leveled compaction.
+
+crystal: '>= 1.22.0'
+license: MIT
