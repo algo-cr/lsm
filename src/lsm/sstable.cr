@@ -10,8 +10,17 @@ require "./manifest"
 
 @[Link("zstd", pkg_config: "libzstd")]
 lib LibLsmZstd
+  type CCtx = Void
+  type DCtx = Void
+
   fun compress = ZSTD_compress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
   fun decompress = ZSTD_decompress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
+  fun create_cctx = ZSTD_createCCtx : CCtx*
+  fun free_cctx = ZSTD_freeCCtx(cctx : CCtx*) : LibC::SizeT
+  fun compress_cctx = ZSTD_compressCCtx(cctx : CCtx*, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
+  fun create_dctx = ZSTD_createDCtx : DCtx*
+  fun free_dctx = ZSTD_freeDCtx(dctx : DCtx*) : LibC::SizeT
+  fun decompress_dctx = ZSTD_decompressDCtx(dctx : DCtx*, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
   fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
   fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
   fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
@@ -108,33 +117,93 @@ module Lsm
 
     @@next_cache_id = Atomic(UInt64).new(1_u64)
 
+    # Thread-safe pool of reusable Zstd compression/decompression contexts
+    # avoiding per-block CCtx/DCtx heap allocation & table initialization.
+    private MAX_POOLED_CTX = 32
+    @@zstd_cctx_mutex = Sync::Mutex.new(:unchecked)
+    @@zstd_cctxs = [] of Pointer(LibLsmZstd::CCtx)
+    @@zstd_dctx_mutex = Sync::Mutex.new(:unchecked)
+    @@zstd_dctxs = [] of Pointer(LibLsmZstd::DCtx)
+
     def self.allocate_cache_id : UInt64
       @@next_cache_id.add(1_u64)
+    end
+
+    protected def self.acquire_cctx : Pointer(LibLsmZstd::CCtx)
+      ctx = @@zstd_cctx_mutex.synchronize { @@zstd_cctxs.pop? }
+      return ctx if ctx
+      created = LibLsmZstd.create_cctx
+      raise Error.new("Failed to allocate ZSTD_CCtx") if created.null?
+      created
+    end
+
+    protected def self.release_cctx(ctx : Pointer(LibLsmZstd::CCtx)) : Nil
+      return if ctx.null?
+      stored = @@zstd_cctx_mutex.synchronize do
+        if @@zstd_cctxs.size < MAX_POOLED_CTX
+          @@zstd_cctxs << ctx
+          true
+        else
+          false
+        end
+      end
+      LibLsmZstd.free_cctx(ctx) unless stored
+    end
+
+    protected def self.acquire_dctx : Pointer(LibLsmZstd::DCtx)
+      ctx = @@zstd_dctx_mutex.synchronize { @@zstd_dctxs.pop? }
+      return ctx if ctx
+      created = LibLsmZstd.create_dctx
+      raise Error.new("Failed to allocate ZSTD_DCtx") if created.null?
+      created
+    end
+
+    protected def self.release_dctx(ctx : Pointer(LibLsmZstd::DCtx)) : Nil
+      return if ctx.null?
+      stored = @@zstd_dctx_mutex.synchronize do
+        if @@zstd_dctxs.size < MAX_POOLED_CTX
+          @@zstd_dctxs << ctx
+          true
+        else
+          false
+        end
+      end
+      LibLsmZstd.free_dctx(ctx) unless stored
     end
 
     def self.compress_zstd(src : Bytes, level : Int32 = 3) : Bytes
       return Bytes.empty if src.empty?
       bound = LibLsmZstd.compress_bound(src.size.to_u64)
-      dst = Bytes.new(bound.to_i32)
-      res = LibLsmZstd.compress(dst.to_unsafe.as(Void*), bound, src.to_unsafe.as(Void*), src.size.to_u64, level)
-      if LibLsmZstd.is_error(res) != 0_u32
-        raise Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+      dst = Slice.new(GC.malloc_atomic(bound).as(Pointer(UInt8)), bound.to_i32)
+      cctx = acquire_cctx
+      begin
+        res = LibLsmZstd.compress_cctx(cctx, dst.to_unsafe.as(Void*), bound, src.to_unsafe.as(Void*), src.size.to_u64, level)
+        if LibLsmZstd.is_error(res) != 0_u32
+          raise Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        end
+        dst[0, res.to_i32]
+      ensure
+        release_cctx(cctx)
       end
-      dst[0, res.to_i32]
     end
 
     def self.decompress_zstd(src : Bytes, uncompressed_size : Int32) : Bytes
       return Bytes.empty if uncompressed_size == 0
       raise CorruptionError.new("Invalid uncompressed block size: #{uncompressed_size}") if uncompressed_size < 0
-      dst = Bytes.new(uncompressed_size)
-      res = LibLsmZstd.decompress(dst.to_unsafe.as(Void*), uncompressed_size.to_u64, src.to_unsafe.as(Void*), src.size.to_u64)
-      if LibLsmZstd.is_error(res) != 0_u32
-        raise CorruptionError.new("Zstd decompression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+      dst = Slice.new(GC.malloc_atomic(uncompressed_size.to_u64).as(Pointer(UInt8)), uncompressed_size)
+      dctx = acquire_dctx
+      begin
+        res = LibLsmZstd.decompress_dctx(dctx, dst.to_unsafe.as(Void*), uncompressed_size.to_u64, src.to_unsafe.as(Void*), src.size.to_u64)
+        if LibLsmZstd.is_error(res) != 0_u32
+          raise CorruptionError.new("Zstd decompression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        end
+        unless res.to_i32 == uncompressed_size
+          raise CorruptionError.new("Zstd decompressed size mismatch: expected #{uncompressed_size}, got #{res}")
+        end
+        dst
+      ensure
+        release_dctx(dctx)
       end
-      unless res.to_i32 == uncompressed_size
-        raise CorruptionError.new("Zstd decompressed size mismatch: expected #{uncompressed_size}, got #{res}")
-      end
-      dst
     end
 
     struct IndexEntry
@@ -188,7 +257,7 @@ module Lsm
     @index = [] of SSTable::IndexEntry
     @range_tombstones = [] of RangeTombstone
     @block_buf : Bytes
-    @block_pos : Int32 = 0
+    @block_pos : Int32 = SSTable::V2_BLOCK_HEADER_SIZE
     @block_first_key : Bytes? = nil
     @block_entry_count = 0_u32
     @last_key_buf = Bytes.new(256)
@@ -196,6 +265,8 @@ module Lsm
     @last_seq : UInt64 = 0_u64
     @bytes_written = 0_u64
     @finished = false
+    @zstd_cctx : Pointer(LibLsmZstd::CCtx) = Pointer(LibLsmZstd::CCtx).null
+    @compress_buf : Bytes = Bytes.empty
 
     def initialize(
       @path : String,
@@ -212,9 +283,12 @@ module Lsm
 
       @tmp_path = "#{@path}.tmp"
       @bloom = BloomFilter.new(Math.max(1, expected_keys), bits_per_key)
-      @block_buf = Bytes.new(@block_size + 512)
+      @block_buf = Bytes.new(@block_size + 512 + SSTable::V2_BLOCK_HEADER_SIZE)
       @file = File.open(@tmp_path, "wb")
       @file.buffer_size = 65536
+      if @compression.zstd?
+        @zstd_cctx = SSTable.acquire_cctx
+      end
 
       begin
         header = uninitialized UInt8[SSTable::HEADER_SIZE]
@@ -223,9 +297,14 @@ module Lsm
         @file.write(header.to_slice)
         @bytes_written = SSTable::HEADER_SIZE.to_u64
       rescue ex
+        release_zstd_cctx!
         cleanup_tmp
         raise ex
       end
+    end
+
+    def finalize : Nil
+      release_zstd_cctx!
     end
 
     # Appends a sorted entry (`value == nil` writes a tombstone).
@@ -250,7 +329,7 @@ module Lsm
 
       # Flush completed block BEFORE starting a new user key so all MVCC versions
       # of the same user key always reside within a single block!
-      if !same_key && @block_entry_count > 0 && @block_pos >= @block_size
+      if !same_key && @block_entry_count > 0 && (@block_pos - SSTable::V2_BLOCK_HEADER_SIZE) >= @block_size
         flush_block
       end
 
@@ -265,31 +344,39 @@ module Lsm
       @max_seq = seq if seq > @max_seq
 
       if @block_first_key.nil?
-        first_copy = Bytes.new(key.size)
-        key.copy_to(first_copy) unless key.empty?
+        first_copy = Slice.new(GC.malloc_atomic(key.size.to_u64).as(Pointer(UInt8)), key.size)
+        first_copy.to_unsafe.copy_from(key.to_unsafe, key.size) unless key.empty?
         @block_first_key = first_copy
       end
 
       flags = value.nil? ? SSTable::FLAG_TOMBSTONE : SSTable::FLAG_VALUE
       val_bytes = value || Bytes.empty
-      entry_len = SSTable::V2_ENTRY_HEADER_SIZE + key.size + val_bytes.size
+      klen = key.size
+      vlen = val_bytes.size
+      entry_len = SSTable::V2_ENTRY_HEADER_SIZE + klen + vlen
       needed = @block_pos + entry_len
       if needed > @block_buf.size
         new_cap = @block_buf.size * 2
         new_cap = needed if new_cap < needed
-        nb = Bytes.new(new_cap)
+        nb = Slice.new(GC.malloc_atomic(new_cap.to_u64).as(Pointer(UInt8)), new_cap)
         nb.to_unsafe.copy_from(@block_buf.to_unsafe, @block_pos) if @block_pos > 0
         @block_buf = nb
       end
 
       bptr = @block_buf.to_unsafe + @block_pos
       bptr[0] = flags
-      IO::ByteFormat::LittleEndian.encode(seq, Slice.new(bptr + 1, 8))
-      IO::ByteFormat::LittleEndian.encode(key.size.to_u32, Slice.new(bptr + 9, 4))
-      IO::ByteFormat::LittleEndian.encode(val_bytes.size.to_u32, Slice.new(bptr + 13, 4))
-      (bptr + SSTable::V2_ENTRY_HEADER_SIZE).copy_from(key.to_unsafe, key.size) unless key.empty?
-      (bptr + SSTable::V2_ENTRY_HEADER_SIZE + key.size).copy_from(val_bytes.to_unsafe, val_bytes.size) unless val_bytes.empty?
-      @block_pos += entry_len
+      {% if flag?(:big_endian) %}
+        IO::ByteFormat::LittleEndian.encode(seq, Slice.new(bptr + 1, 8))
+        IO::ByteFormat::LittleEndian.encode(klen.to_u32, Slice.new(bptr + 9, 4))
+        IO::ByteFormat::LittleEndian.encode(vlen.to_u32, Slice.new(bptr + 13, 4))
+      {% else %}
+        (bptr + 1).as(Pointer(UInt64)).value = seq
+        (bptr + 9).as(Pointer(UInt32)).value = klen.to_u32
+        (bptr + 13).as(Pointer(UInt32)).value = vlen.to_u32
+      {% end %}
+      (bptr + SSTable::V2_ENTRY_HEADER_SIZE).copy_from(key.to_unsafe, klen) if klen > 0
+      (bptr + SSTable::V2_ENTRY_HEADER_SIZE + klen).copy_from(val_bytes.to_unsafe, vlen) if vlen > 0
+      @block_pos = needed
 
       @bloom.add(key) unless same_key
       @block_entry_count += 1_u32
@@ -404,44 +491,92 @@ module Lsm
       rescue ex
         cleanup_tmp
         raise ex
+      ensure
+        release_zstd_cctx!
       end
     end
 
     def abort : Nil
       return if @finished
       @finished = true
+      release_zstd_cctx!
       cleanup_tmp
+    end
+
+    private def release_zstd_cctx! : Nil
+      unless @zstd_cctx.null?
+        SSTable.release_cctx(@zstd_cctx)
+        @zstd_cctx = Pointer(LibLsmZstd::CCtx).null
+      end
     end
 
     private def flush_block : Nil
       block_offset = @bytes_written
-      raw_bytes = Slice.new(@block_buf.to_unsafe, @block_pos)
-      uncompressed_size = @block_pos.to_u32
+      raw_len = @block_pos - SSTable::V2_BLOCK_HEADER_SIZE
+      raw_ptr = @block_buf.to_unsafe + SSTable::V2_BLOCK_HEADER_SIZE
+      raw_bytes = Slice.new(raw_ptr, raw_len)
+      uncompressed_size = raw_len.to_u32
 
-      codec = Compression::None
-      payload = raw_bytes
-      if @compression.zstd? && raw_bytes.size > 0
-        compressed = SSTable.compress_zstd(raw_bytes, @zstd_level)
-        if compressed.size < raw_bytes.size
-          codec = Compression::Zstd
-          payload = compressed
+      use_compressed = false
+      comp_len = 0
+
+      if @compression.zstd? && raw_len > 0
+        bound = LibLsmZstd.compress_bound(raw_len.to_u64).to_i32
+        needed_cbuf = SSTable::V2_BLOCK_HEADER_SIZE + bound
+        if needed_cbuf > @compress_buf.size
+          @compress_buf = Slice.new(GC.malloc_atomic(needed_cbuf.to_u64).as(Pointer(UInt8)), needed_cbuf)
         end
+        cctx = @zstd_cctx
+        if cctx.null?
+          cctx = SSTable.acquire_cctx
+          @zstd_cctx = cctx
+        end
+        res = LibLsmZstd.compress_cctx(
+          cctx,
+          (@compress_buf.to_unsafe + SSTable::V2_BLOCK_HEADER_SIZE).as(Void*),
+          bound.to_u64,
+          raw_ptr.as(Void*),
+          raw_len.to_u64,
+          @zstd_level,
+        )
+        if LibLsmZstd.is_error(res) != 0_u32
+          raise Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        end
+        comp_len = res.to_i32
+        use_compressed = comp_len < raw_len
       end
 
-      hdr = uninitialized UInt8[SSTable::V2_BLOCK_HEADER_SIZE]
-      hslice = hdr.to_slice
-      hslice[0] = codec.value
-      IO::ByteFormat::LittleEndian.encode(uncompressed_size, hslice[1, 4])
+      out_ptr : Pointer(UInt8)
+      payload_len : Int32
+      codec : Compression
+      if use_compressed
+        out_ptr = @compress_buf.to_unsafe
+        payload_len = comp_len
+        codec = Compression::Zstd
+      else
+        out_ptr = @block_buf.to_unsafe
+        payload_len = raw_len
+        codec = Compression::None
+      end
+
+      out_ptr[0] = codec.value
+      {% if flag?(:big_endian) %}
+        IO::ByteFormat::LittleEndian.encode(uncompressed_size, Slice.new(out_ptr + 1, 4))
+      {% else %}
+        (out_ptr + 1).as(Pointer(UInt32)).value = uncompressed_size
+      {% end %}
 
       crc = Digest::CRC32.initial
-      crc = Digest::CRC32.update(hslice[0, 5], crc)
-      crc = Digest::CRC32.update(payload, crc) unless payload.empty?
-      IO::ByteFormat::LittleEndian.encode(crc, hslice[5, 4])
+      crc = Digest::CRC32.update(Slice.new(out_ptr, 5), crc)
+      crc = Digest::CRC32.update(Slice.new(out_ptr + SSTable::V2_BLOCK_HEADER_SIZE, payload_len), crc) if payload_len > 0
+      {% if flag?(:big_endian) %}
+        IO::ByteFormat::LittleEndian.encode(crc, Slice.new(out_ptr + 5, 4))
+      {% else %}
+        (out_ptr + 5).as(Pointer(UInt32)).value = crc
+      {% end %}
 
-      @file.write(hslice)
-      @file.write(payload) unless payload.empty?
-
-      total_block_size = SSTable::V2_BLOCK_HEADER_SIZE + payload.size
+      total_block_size = SSTable::V2_BLOCK_HEADER_SIZE + payload_len
+      @file.write(Slice.new(out_ptr, total_block_size))
       @bytes_written += total_block_size.to_u64
 
       @index << SSTable::IndexEntry.new(
@@ -451,7 +586,7 @@ module Lsm
         entry_count: @block_entry_count,
       )
 
-      @block_pos = 0
+      @block_pos = SSTable::V2_BLOCK_HEADER_SIZE
       @block_first_key = nil
       @block_entry_count = 0_u32
     end
@@ -469,8 +604,12 @@ module Lsm
   # `prev`) traversal in O(block_size) RAM.
   class SSTableIterator
     @reader : SSTableReader
+    @bypass_cache : Bool
     @block_idx : Int32 = -1
     @block_bytes : Bytes = Bytes.empty
+    @block_entry_count : Int32 = 0
+    @block_offset : Int32 = 0
+    @offsets_parsed : Bool = false
     @entry_offsets = [] of Int32
     @entry_idx : Int32 = -1
     @cur_key : Bytes = Bytes.empty
@@ -479,7 +618,7 @@ module Lsm
     @valid : Bool = false
     @closed : Bool = false
 
-    def initialize(@reader : SSTableReader)
+    def initialize(@reader : SSTableReader, @bypass_cache : Bool = false)
       @reader.acquire_reader!
     end
 
@@ -512,11 +651,13 @@ module Lsm
         @valid = false
         return
       end
-      load_block(0)
-      if @entry_offsets.empty?
+      load_block_lazy(0)
+      if @block_entry_count == 0
         @valid = false
       else
-        position_at(0)
+        @entry_idx = 0
+        @cur_key, @cur_val, @cur_seq, @block_offset = @reader.decode_entry_and_advance_internal(@block_bytes, 0)
+        @valid = true
       end
     end
 
@@ -527,7 +668,7 @@ module Lsm
         @valid = false
         return
       end
-      load_block(cnt - 1)
+      load_block_with_offsets(cnt - 1)
       if @entry_offsets.empty?
         @valid = false
       else
@@ -548,7 +689,7 @@ module Lsm
       bidx = 0 if bidx < 0
 
       while bidx < cnt
-        load_block(bidx)
+        load_block_with_offsets(bidx)
         n = @entry_offsets.size
         if n > 0
           # Binary search within the block comparing key slices directly
@@ -590,7 +731,7 @@ module Lsm
       end
 
       while bidx >= 0
-        load_block(bidx)
+        load_block_with_offsets(bidx)
         n = @entry_offsets.size
         if n > 0
           lo = 0
@@ -619,14 +760,20 @@ module Lsm
       ensure_open!
       return unless @valid
       next_idx = @entry_idx + 1
-      if next_idx < @entry_offsets.size
-        position_at(next_idx)
+      if next_idx < @block_entry_count
+        if @offsets_parsed
+          position_at(next_idx)
+        else
+          @entry_idx = next_idx
+          @cur_key, @cur_val, @cur_seq, @block_offset = @reader.decode_entry_and_advance_internal(@block_bytes, @block_offset)
+        end
       elsif @block_idx + 1 < @reader.block_count
-        load_block(@block_idx + 1)
-        if @entry_offsets.empty?
+        load_block_lazy(@block_idx + 1)
+        if @block_entry_count == 0
           @valid = false
         else
-          position_at(0)
+          @entry_idx = 0
+          @cur_key, @cur_val, @cur_seq, @block_offset = @reader.decode_entry_and_advance_internal(@block_bytes, 0)
         end
       else
         @valid = false
@@ -638,9 +785,10 @@ module Lsm
       return unless @valid
       prev_idx = @entry_idx - 1
       if prev_idx >= 0
+        ensure_offsets_parsed!
         position_at(prev_idx)
       elsif @block_idx > 0
-        load_block(@block_idx - 1)
+        load_block_with_offsets(@block_idx - 1)
         if @entry_offsets.empty?
           @valid = false
         else
@@ -657,6 +805,7 @@ module Lsm
       @valid = false
       @block_bytes = Bytes.empty
       @entry_offsets.clear
+      @offsets_parsed = false
       @reader.release_reader!
     end
 
@@ -664,18 +813,43 @@ module Lsm
       raise Error.new("SSTableIterator is closed") if @closed
     end
 
-    private def load_block(bidx : Int32) : Nil
-      return if @block_idx == bidx && !@entry_offsets.empty?
+    private def load_block_lazy(bidx : Int32) : Nil
+      if @block_idx == bidx && @block_entry_count > 0
+        @block_offset = 0
+        return
+      end
       @block_idx = bidx
-      @block_bytes = @reader.read_verified_block_by_index(bidx)
+      @block_bytes = @bypass_cache ? @reader.read_verified_block_uncached_by_index(bidx) : @reader.read_verified_block_by_index(bidx)
+      @block_entry_count = @reader.index_entry(bidx).entry_count.to_i32
+      @block_offset = 0
+      @offsets_parsed = false
+    end
+
+    private def load_block_with_offsets(bidx : Int32) : Nil
+      if @block_idx == bidx && @offsets_parsed
+        return
+      end
+      if @block_idx != bidx
+        @block_idx = bidx
+        @block_bytes = @bypass_cache ? @reader.read_verified_block_uncached_by_index(bidx) : @reader.read_verified_block_by_index(bidx)
+        @block_entry_count = @reader.index_entry(bidx).entry_count.to_i32
+      end
       @entry_offsets.clear
-      @reader.parse_block_offsets(@block_bytes, @reader.index_entry(bidx).entry_count, @entry_offsets)
+      @reader.parse_block_offsets(@block_bytes, @block_entry_count.to_u32, @entry_offsets)
+      @offsets_parsed = true
+    end
+
+    private def ensure_offsets_parsed! : Nil
+      return if @offsets_parsed
+      @entry_offsets.clear
+      @reader.parse_block_offsets(@block_bytes, @block_entry_count.to_u32, @entry_offsets)
+      @offsets_parsed = true
     end
 
     private def position_at(idx : Int32) : Nil
       @entry_idx = idx
       off = @entry_offsets[idx]
-      @cur_key, @cur_val, @cur_seq = @reader.decode_entry_at(@block_bytes, off)
+      @cur_key, @cur_val, @cur_seq, @block_offset = @reader.decode_entry_and_advance_internal(@block_bytes, off)
       @valid = true
     end
   end
@@ -698,6 +872,9 @@ module Lsm
 
     @file : File
     @index : Array(SSTable::IndexEntry)
+    @index_cpl : Int32 = 0
+    @index_suffixes : Pointer(UInt64) = Pointer(UInt64).null
+    @block_indices : Pointer(Atomic(Pointer(UInt8))) = Pointer(Atomic(Pointer(UInt8))).null
     @block_cache : BlockCache?
     @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null
     @mmap_size : LibC::SizeT = 0_u64
@@ -776,6 +953,37 @@ module Lsm
       @range_tombstones = parsed[6]
       @first_key = parsed[7]
       @last_key = parsed[8]
+
+      unless @index.empty?
+        n = @index.size
+        # Common prefix length of the entire SSTable [first_key, last_key]
+        fk_ptr = @first_key.to_unsafe
+        lk_ptr = @last_key.to_unsafe
+        min_fl = @first_key.size < @last_key.size ? @first_key.size : @last_key.size
+        cpl = 0
+        while cpl < min_fl && fk_ptr[cpl] == lk_ptr[cpl]
+          cpl += 1
+        end
+        @index_cpl = cpl
+
+        # Contiguous L1-friendly 8-byte big-endian suffixes starting at `@index_cpl`
+        # for pure branchless upper-bound binary search over block index.
+        sfx = GC.malloc_atomic((n * 8).to_u64).as(Pointer(UInt64))
+        idx_ptr = @index.to_unsafe
+        i = 0
+        while i < n
+          fk = idx_ptr[i].first_key
+          sfx[i] = Lsm.load_be_prefix_u64(fk.to_unsafe, fk.size, cpl)
+          i += 1
+        end
+        @index_suffixes = sfx
+
+        # Allocate with GC.malloc (NOT malloc_atomic) so Boehm GC traces cached block-index pointers.
+        byte_sz = (n * sizeof(Atomic(Pointer(UInt8)))).to_u64
+        buf = GC.malloc(byte_sz).as(Pointer(Atomic(Pointer(UInt8))))
+        buf.clear(n)
+        @block_indices = buf
+      end
     end
 
     def finalize : Nil
@@ -859,12 +1067,12 @@ module Lsm
     # concurrent close/unmap) and has already verified `key_in_range?(key)`.
     protected def get_at_with_hashes_fast(key : Bytes, h1 : UInt64, h2 : UInt64, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
       return {false, nil, 0_u64} unless @bloom_filter.might_contain_hashes?(h1, h2)
-      lookup_in_blocks(key, read_seq)
+      lookup_in_blocks_in_range(key, read_seq)
     end
 
     # Creates a lazy block-at-a-time streaming iterator over this SSTable.
-    def iterator : SSTableIterator
-      SSTableIterator.new(self)
+    def iterator(bypass_cache : Bool = false) : SSTableIterator
+      SSTableIterator.new(self, bypass_cache: bypass_cache)
     end
 
     # Iterates entries in `[start_key, end_key)` (or inclusive if `end_inclusive`
@@ -1011,6 +1219,16 @@ module Lsm
           break if end_inclusive ? cmp > 0 : cmp >= 0
         end
 
+        # Skip per-entry end_key comparison on interior blocks whose successor
+        # block's first_key is strictly below end_key.
+        check_end_in_block = has_end
+        if check_end_in_block && block_idx + 1 < idx_size
+          next_fk = idx_ptr[block_idx + 1].first_key
+          if Lsm.compare_bytes(next_fk, end_key.not_nil!) < 0
+            check_end_in_block = false
+          end
+        end
+
         block_bytes = read_verified_block_unlocked(meta)
         bptr = block_bytes.to_unsafe
         blen = block_bytes.size
@@ -1038,10 +1256,7 @@ module Lsm
           kptr = bptr + pos
 
           if check_start
-            min_l = klen < sk_len ? klen : sk_len
-            scmp = min_l > 0 ? kptr.memcmp(sk_ptr, min_l) : 0
-            scmp = klen <=> sk_len if scmp == 0
-            if scmp < 0
+            if Lsm.compare_ptr(kptr, klen, sk_ptr, sk_len) < 0
               offset = next_off
               i += 1_u32
               next
@@ -1049,17 +1264,15 @@ module Lsm
             check_start = false
           end
 
-          if has_end
-            min_l = klen < ek_len ? klen : ek_len
-            ecmp = min_l > 0 ? kptr.memcmp(ek_ptr, min_l) : 0
-            ecmp = klen <=> ek_len if ecmp == 0
+          if check_end_in_block
+            ecmp = Lsm.compare_ptr(kptr, klen, ek_ptr, ek_len)
             if end_inclusive ? ecmp > 0 : ecmp >= 0
               done = true
               break
             end
           end
 
-          if has_last && klen == last_klen && (klen == 0 || kptr.memcmp(last_kptr, klen) == 0)
+          if has_last && Lsm.equal_ptr?(kptr, klen, last_kptr, last_klen)
             if emitted
               offset = next_off
               i += 1_u32
@@ -1154,6 +1367,21 @@ module Lsm
       read_verified_block_unlocked(@index[idx])
     end
 
+    protected def read_verified_block_uncached_by_index(idx : Int32) : Bytes
+      meta = @index[idx]
+      raw = read_file_region(meta.block_offset.to_i64, meta.block_size.to_i32)
+      if @format_version == SSTable::FORMAT_VERSION_V1
+        raw
+      else
+        decode_v2_block(raw, zero_copy: true)
+      end
+    end
+
+    @[AlwaysInline]
+    protected def decode_entry_and_advance_internal(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64, Int32}
+      decode_entry_and_advance(block_bytes, offset)
+    end
+
     protected def parse_block_offsets(block_bytes : Bytes, count : UInt32, out_offsets : Array(Int32)) : Nil
       offset = 0
       len = block_bytes.size
@@ -1229,9 +1457,163 @@ module Lsm
       block_idx = find_block_for_key(key)
       return {false, nil, 0_u64} if block_idx < 0
 
-      meta = @index[block_idx]
+      meta = @index.to_unsafe[block_idx]
       block_bytes = read_verified_block_unlocked(meta)
+      if @format_version == SSTable::FORMAT_VERSION_V2 && meta.entry_count > 0_u32
+        bidx_buf = get_or_build_v2_block_index(block_idx, block_bytes, meta.entry_count)
+        return binary_search_v2_block(block_bytes, bidx_buf, meta.entry_count.to_i32, key, read_seq)
+      end
       scan_block_bytes(block_bytes, meta.entry_count, key, read_seq)
+    end
+
+    # Variant when caller has already verified `first_key <= key <= last_key`.
+    @[AlwaysInline]
+    private def lookup_in_blocks_in_range(key : Bytes, read_seq : UInt64) : {Bool, Bytes?, UInt64}
+      block_idx = find_block_for_key_in_range(key)
+      meta = @index.to_unsafe[block_idx]
+      block_bytes = read_verified_block_unlocked(meta)
+      if @format_version == SSTable::FORMAT_VERSION_V2 && meta.entry_count > 0_u32
+        bidx_buf = get_or_build_v2_block_index(block_idx, block_bytes, meta.entry_count)
+        return binary_search_v2_block(block_bytes, bidx_buf, meta.entry_count.to_i32, key, read_seq)
+      end
+      scan_block_bytes(block_bytes, meta.entry_count, key, read_seq)
+    end
+
+    @[AlwaysInline]
+    private def get_or_build_v2_block_index(block_idx : Int32, block_bytes : Bytes, count : UInt32) : Pointer(UInt8)
+      slot = @block_indices + block_idx
+      ptr = slot.value.get(:acquire)
+      return ptr unless ptr.null?
+      build_v2_block_index(slot, block_bytes, count)
+    end
+
+    # Builds a compact, prefix-compressed, L1-friendly block search index:
+    #   [0..4)             : cpl (Int32, common prefix length of first & last key)
+    #   [4..8)             : reserved (0)
+    #   [8..8+8*n)         : suffixes (UInt64[n], big-endian 8B starting at `cpl`)
+    #   [8+8*n..8+12*n)    : offsets  (Int32[n], byte offset of each entry in block)
+    @[NoInline]
+    private def build_v2_block_index(slot : Pointer(Atomic(Pointer(UInt8))), block_bytes : Bytes, count : UInt32) : Pointer(UInt8)
+      n = count.to_i32
+      total_bytes = 8 + n * 12
+      buf = GC.malloc_atomic(total_bytes.to_u64).as(Pointer(UInt8))
+      suffixes = (buf + 8).as(Pointer(UInt64))
+      offsets = (buf + 8 + n * 8).as(Pointer(Int32))
+
+      bptr = block_bytes.to_unsafe
+      blen = block_bytes.size
+      offset = 0
+      i = 0
+      while i < n
+        if offset + SSTable::V2_ENTRY_HEADER_SIZE > blen
+          raise CorruptionError.new("Corrupted SSTable v2 block in #{@path}: truncated header")
+        end
+        offsets[i] = offset
+        ek_len = decode_u32_le(bptr + offset + 9).to_i32
+        ev_len = decode_u32_le(bptr + offset + 13).to_i32
+        next_off = offset + SSTable::V2_ENTRY_HEADER_SIZE + ek_len + ev_len
+        if ek_len < 0 || ev_len < 0 || next_off > blen
+          raise CorruptionError.new("Corrupted SSTable v2 block in #{@path}: truncated entry")
+        end
+        offset = next_off
+        i += 1
+      end
+
+      # Compute longest common prefix between first and last key in this sorted block
+      first_off = offsets[0]
+      last_off = offsets[n - 1]
+      fk_len = decode_u32_le(bptr + first_off + 9).to_i32
+      lk_len = decode_u32_le(bptr + last_off + 9).to_i32
+      fk_ptr = bptr + first_off + SSTable::V2_ENTRY_HEADER_SIZE
+      lk_ptr = bptr + last_off + SSTable::V2_ENTRY_HEADER_SIZE
+      min_fl = fk_len < lk_len ? fk_len : lk_len
+      cpl = 0
+      while cpl < min_fl && fk_ptr[cpl] == lk_ptr[cpl]
+        cpl += 1
+      end
+
+      buf.as(Pointer(Int32)).value = cpl
+      (buf + 4).as(Pointer(Int32)).value = 0
+
+      i = 0
+      while i < n
+        off = offsets[i]
+        ek_len = decode_u32_le(bptr + off + 9).to_i32
+        ek_ptr = bptr + off + SSTable::V2_ENTRY_HEADER_SIZE
+        suffixes[i] = Lsm.load_be_prefix_u64(ek_ptr, ek_len, cpl)
+        i += 1
+      end
+
+      slot.value.set(buf, :release)
+      buf
+    end
+
+    @[AlwaysInline]
+    private def binary_search_v2_block(
+      block_bytes : Bytes,
+      buf : Pointer(UInt8),
+      count : Int32,
+      key : Bytes,
+      read_seq : UInt64,
+    ) : {Bool, Bytes?, UInt64}
+      bptr = block_bytes.to_unsafe
+      kptr = key.to_unsafe
+      ksize = key.size
+      cpl = buf.as(Pointer(Int32)).value
+
+      # Because find_block_for_key guarantees key >= first_key, any mismatch
+      # within the block's common prefix means key > last_key (instant miss!).
+      if cpl > 0
+        return {false, nil, 0_u64} if ksize < cpl
+        return {false, nil, 0_u64} unless Lsm.equal_ptr?(kptr, cpl, bptr + SSTable::V2_ENTRY_HEADER_SIZE, cpl)
+      end
+
+      key_suf = Lsm.load_be_prefix_u64(kptr, ksize, cpl)
+      suffixes = (buf + 8).as(Pointer(UInt64))
+
+      # Branchless lower-bound binary search over contiguous UInt64 suffixes
+      # (zero loads from block_bytes and zero branch mispredictions!).
+      lo = 0
+      rem = count
+      while rem > 1
+        half = rem >> 1
+        mid = lo + half
+        lo = suffixes[mid] < key_suf ? mid : lo
+        rem -= half
+      end
+      lo += 1 if lo < count && suffixes[lo] < key_suf
+
+      offsets = (buf + 8 + count * 8).as(Pointer(Int32))
+      while lo < count && suffixes[lo] == key_suf
+        off = offsets[lo]
+        ek_len = decode_u32_le(bptr + off + 9).to_i32
+        ek_ptr = bptr + off + SSTable::V2_ENTRY_HEADER_SIZE
+        cmp = Lsm.compare_ptr(ek_ptr + cpl, ek_len - cpl, kptr + cpl, ksize - cpl)
+        if cmp < 0
+          lo += 1
+          next
+        elsif cmp > 0
+          return {false, nil, 0_u64}
+        end
+
+        eseq = decode_u64_le(bptr + off + 1)
+        if eseq <= read_seq
+          flags = bptr[off]
+          if flags == SSTable::FLAG_TOMBSTONE
+            return {true, nil, eseq}
+          else
+            ev_len = decode_u32_le(bptr + off + 13).to_i32
+            if ev_len == 0
+              return {true, Bytes.empty, eseq}
+            end
+            val_out = Slice.new(GC.malloc_atomic(ev_len.to_u64).as(Pointer(UInt8)), ev_len)
+            val_out.to_unsafe.copy_from(ek_ptr + ek_len, ev_len)
+            return {true, val_out, eseq}
+          end
+        end
+        lo += 1
+      end
+      {false, nil, 0_u64}
     end
 
     private def read_verified_block_unlocked(meta : SSTable::IndexEntry) : Bytes
@@ -1256,14 +1638,14 @@ module Lsm
       uncompressed
     end
 
-    private def decode_v2_block(raw : Bytes) : Bytes
+    private def decode_v2_block(raw : Bytes, zero_copy : Bool = false) : Bytes
       if raw.size < SSTable::V2_BLOCK_HEADER_SIZE
         raise CorruptionError.new("Corrupted SSTable #{@path}: truncated v2 block header (#{raw.size} bytes)")
       end
       codec_byte = raw[0]
       codec = Compression.from_value?(codec_byte) || raise CorruptionError.new("Unknown SSTable block compression codec #{codec_byte} in #{@path}")
-      uncompressed_size = IO::ByteFormat::LittleEndian.decode(UInt32, raw[1, 4]).to_i32
-      stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, raw[5, 4])
+      uncompressed_size = decode_u32_le(raw.to_unsafe + 1).to_i32
+      stored_crc = decode_u32_le(raw.to_unsafe + 5)
       payload = raw[SSTable::V2_BLOCK_HEADER_SIZE, raw.size - SSTable::V2_BLOCK_HEADER_SIZE]
 
       crc = Digest::CRC32.initial
@@ -1278,7 +1660,7 @@ module Lsm
         unless payload.size == uncompressed_size
           raise CorruptionError.new("Corrupted SSTable uncompressed block size in #{@path}: expected #{uncompressed_size}, got #{payload.size}")
         end
-        copy_slice(payload)
+        zero_copy ? payload : copy_slice(payload)
       when .zstd?
         SSTable.decompress_zstd(payload, uncompressed_size)
       else
@@ -1415,25 +1797,44 @@ module Lsm
     end
 
     @[AlwaysInline]
-    private def find_block_for_key(key : Bytes) : Int32
-      return -1 if @index.empty?
-      idx_ptr = @index.to_unsafe
-      return -1 if Lsm.compare_bytes(key, idx_ptr[0].first_key) < 0
+    private def find_block_for_key_in_range(key : Bytes) : Int32
+      n = @index.size
+      return 0 if n <= 1
 
+      key_suf = Lsm.load_be_prefix_u64(key.to_unsafe, key.size, @index_cpl)
+      sfx = @index_suffixes
+
+      # Pure branchless upper-bound binary search: largest `lo` with `sfx[lo] <= key_suf`
       lo = 0
-      hi = @index.size - 1
-      ans = 0
-      while lo <= hi
-        mid = lo + ((hi - lo) >> 1)
-        cmp = Lsm.compare_bytes(idx_ptr[mid].first_key, key)
-        if cmp <= 0
-          ans = mid
-          lo = mid + 1
-        else
-          hi = mid - 1
+      rem = n
+      while rem > 1
+        half = rem >> 1
+        mid = lo + half
+        lo = sfx[mid] <= key_suf ? mid : lo
+        rem -= half
+      end
+
+      # Only disambiguate full key if suffix tied on keys longer than `@index_cpl + 8`
+      if sfx[lo] == key_suf
+        idx_ptr = @index.to_unsafe
+        while lo > 0 && Lsm.compare_bytes(idx_ptr[lo].first_key, key) > 0
+          lo -= 1
         end
       end
-      ans
+      lo
+    end
+
+    @[AlwaysInline]
+    private def find_block_for_key(key : Bytes) : Int32
+      n = @index.size
+      return -1 if n == 0
+      idx_ptr = @index.to_unsafe
+      return -1 if Lsm.compare_bytes(key, idx_ptr[0].first_key) < 0
+      return 0 if n == 1
+      return n - 1 if Lsm.compare_bytes(key, @last_key) >= 0
+
+      # Now `first_key <= key < last_key`, so `key` shares `@index_cpl` prefix!
+      find_block_for_key_in_range(key)
     end
 
     private def scan_block_bytes(block_bytes : Bytes, count : UInt32, key : Bytes, read_seq : UInt64) : {Bool, Bytes?, UInt64}
@@ -1691,8 +2092,8 @@ module Lsm
     @[AlwaysInline]
     private def copy_slice(src : Bytes) : Bytes
       return Bytes.empty if src.empty?
-      dst = Bytes.new(src.size)
-      src.copy_to(dst)
+      dst = Slice.new(GC.malloc_atomic(src.size.to_u64).as(Pointer(UInt8)), src.size)
+      dst.to_unsafe.copy_from(src.to_unsafe, src.size)
       dst
     end
   end
