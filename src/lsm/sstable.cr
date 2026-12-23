@@ -10,17 +10,17 @@ require "./manifest"
 
 @[Link("zstd", pkg_config: "libzstd")]
 lib LibLsmZstd
-  type CCtx = Void
-  type DCtx = Void
+  alias CCtx = Void*
+  alias DCtx = Void*
 
   fun compress = ZSTD_compress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
   fun decompress = ZSTD_decompress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
-  fun create_cctx = ZSTD_createCCtx : CCtx*
-  fun free_cctx = ZSTD_freeCCtx(cctx : CCtx*) : LibC::SizeT
-  fun compress_cctx = ZSTD_compressCCtx(cctx : CCtx*, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
-  fun create_dctx = ZSTD_createDCtx : DCtx*
-  fun free_dctx = ZSTD_freeDCtx(dctx : DCtx*) : LibC::SizeT
-  fun decompress_dctx = ZSTD_decompressDCtx(dctx : DCtx*, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
+  fun create_cctx = ZSTD_createCCtx : CCtx
+  fun free_cctx = ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
+  fun compress_cctx = ZSTD_compressCCtx(cctx : CCtx, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
+  fun create_dctx = ZSTD_createDCtx : DCtx
+  fun free_dctx = ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
+  fun decompress_dctx = ZSTD_decompressDCtx(dctx : DCtx, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
   fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
   fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
   fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
@@ -121,15 +121,15 @@ module Lsm
     # avoiding per-block CCtx/DCtx heap allocation & table initialization.
     private MAX_POOLED_CTX = 32
     @@zstd_cctx_mutex = Sync::Mutex.new(:unchecked)
-    @@zstd_cctxs = [] of Pointer(LibLsmZstd::CCtx)
+    @@zstd_cctxs = [] of LibLsmZstd::CCtx
     @@zstd_dctx_mutex = Sync::Mutex.new(:unchecked)
-    @@zstd_dctxs = [] of Pointer(LibLsmZstd::DCtx)
+    @@zstd_dctxs = [] of LibLsmZstd::DCtx
 
     def self.allocate_cache_id : UInt64
       @@next_cache_id.add(1_u64)
     end
 
-    protected def self.acquire_cctx : Pointer(LibLsmZstd::CCtx)
+    protected def self.acquire_cctx : LibLsmZstd::CCtx
       ctx = @@zstd_cctx_mutex.synchronize { @@zstd_cctxs.pop? }
       return ctx if ctx
       created = LibLsmZstd.create_cctx
@@ -137,7 +137,7 @@ module Lsm
       created
     end
 
-    protected def self.release_cctx(ctx : Pointer(LibLsmZstd::CCtx)) : Nil
+    protected def self.release_cctx(ctx : LibLsmZstd::CCtx) : Nil
       return if ctx.null?
       stored = @@zstd_cctx_mutex.synchronize do
         if @@zstd_cctxs.size < MAX_POOLED_CTX
@@ -150,7 +150,7 @@ module Lsm
       LibLsmZstd.free_cctx(ctx) unless stored
     end
 
-    protected def self.acquire_dctx : Pointer(LibLsmZstd::DCtx)
+    protected def self.acquire_dctx : LibLsmZstd::DCtx
       ctx = @@zstd_dctx_mutex.synchronize { @@zstd_dctxs.pop? }
       return ctx if ctx
       created = LibLsmZstd.create_dctx
@@ -158,7 +158,7 @@ module Lsm
       created
     end
 
-    protected def self.release_dctx(ctx : Pointer(LibLsmZstd::DCtx)) : Nil
+    protected def self.release_dctx(ctx : LibLsmZstd::DCtx) : Nil
       return if ctx.null?
       stored = @@zstd_dctx_mutex.synchronize do
         if @@zstd_dctxs.size < MAX_POOLED_CTX
@@ -265,7 +265,7 @@ module Lsm
     @last_seq : UInt64 = 0_u64
     @bytes_written = 0_u64
     @finished = false
-    @zstd_cctx : Pointer(LibLsmZstd::CCtx) = Pointer(LibLsmZstd::CCtx).null
+    @zstd_cctx : LibLsmZstd::CCtx = Pointer(Void).null
     @compress_buf : Bytes = Bytes.empty
 
     def initialize(
@@ -506,7 +506,7 @@ module Lsm
     private def release_zstd_cctx! : Nil
       unless @zstd_cctx.null?
         SSTable.release_cctx(@zstd_cctx)
-        @zstd_cctx = Pointer(LibLsmZstd::CCtx).null
+        @zstd_cctx = Pointer(Void).null
       end
     end
 
