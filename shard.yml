@@ -19,3 +19,6 @@ dependencies:
   lru-cache:
     github: algo-cr/lru-cache
     branch: main
+  zstd:
+    github: compress-cr/zstd
+    branch: main

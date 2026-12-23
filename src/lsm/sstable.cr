@@ -1,5 +1,6 @@
 require "digest/crc32"
 require "sync"
+require "zstd"
 {% if flag?(:unix) %}
   require "c/sys/mman"
 {% end %}
@@ -7,24 +8,6 @@ require "./errors"
 require "./bloom_filter"
 require "./block_cache"
 require "./manifest"
-
-@[Link("zstd", pkg_config: "libzstd")]
-lib LibLsmZstd
-  alias CCtx = Void*
-  alias DCtx = Void*
-
-  fun compress = ZSTD_compress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
-  fun decompress = ZSTD_decompress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
-  fun create_cctx = ZSTD_createCCtx : CCtx
-  fun free_cctx = ZSTD_freeCCtx(cctx : CCtx) : LibC::SizeT
-  fun compress_cctx = ZSTD_compressCCtx(cctx : CCtx, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
-  fun create_dctx = ZSTD_createDCtx : DCtx
-  fun free_dctx = ZSTD_freeDCtx(dctx : DCtx) : LibC::SizeT
-  fun decompress_dctx = ZSTD_decompressDCtx(dctx : DCtx, dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
-  fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
-  fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
-  fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
-end
 
 module Lsm
   # Block compression codec for SSTable v2 data blocks.
@@ -117,93 +100,31 @@ module Lsm
 
     @@next_cache_id = Atomic(UInt64).new(1_u64)
 
-    # Thread-safe pool of reusable Zstd compression/decompression contexts
-    # avoiding per-block CCtx/DCtx heap allocation & table initialization.
-    private MAX_POOLED_CTX = 32
-    @@zstd_cctx_mutex = Sync::Mutex.new(:unchecked)
-    @@zstd_cctxs = [] of LibLsmZstd::CCtx
-    @@zstd_dctx_mutex = Sync::Mutex.new(:unchecked)
-    @@zstd_dctxs = [] of LibLsmZstd::DCtx
-
     def self.allocate_cache_id : UInt64
       @@next_cache_id.add(1_u64)
     end
 
-    protected def self.acquire_cctx : LibLsmZstd::CCtx
-      ctx = @@zstd_cctx_mutex.synchronize { @@zstd_cctxs.pop? }
-      return ctx if ctx
-      created = LibLsmZstd.create_cctx
-      raise Error.new("Failed to allocate ZSTD_CCtx") if created.null?
-      created
-    end
-
-    protected def self.release_cctx(ctx : LibLsmZstd::CCtx) : Nil
-      return if ctx.null?
-      stored = @@zstd_cctx_mutex.synchronize do
-        if @@zstd_cctxs.size < MAX_POOLED_CTX
-          @@zstd_cctxs << ctx
-          true
-        else
-          false
-        end
-      end
-      LibLsmZstd.free_cctx(ctx) unless stored
-    end
-
-    protected def self.acquire_dctx : LibLsmZstd::DCtx
-      ctx = @@zstd_dctx_mutex.synchronize { @@zstd_dctxs.pop? }
-      return ctx if ctx
-      created = LibLsmZstd.create_dctx
-      raise Error.new("Failed to allocate ZSTD_DCtx") if created.null?
-      created
-    end
-
-    protected def self.release_dctx(ctx : LibLsmZstd::DCtx) : Nil
-      return if ctx.null?
-      stored = @@zstd_dctx_mutex.synchronize do
-        if @@zstd_dctxs.size < MAX_POOLED_CTX
-          @@zstd_dctxs << ctx
-          true
-        else
-          false
-        end
-      end
-      LibLsmZstd.free_dctx(ctx) unless stored
-    end
-
     def self.compress_zstd(src : Bytes, level : Int32 = 3) : Bytes
       return Bytes.empty if src.empty?
-      bound = LibLsmZstd.compress_bound(src.size.to_u64)
-      dst = Slice.new(GC.malloc_atomic(bound).as(Pointer(UInt8)), bound.to_i32)
-      cctx = acquire_cctx
-      begin
-        res = LibLsmZstd.compress_cctx(cctx, dst.to_unsafe.as(Void*), bound, src.to_unsafe.as(Void*), src.size.to_u64, level)
-        if LibLsmZstd.is_error(res) != 0_u32
-          raise Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
-        end
-        dst[0, res.to_i32]
-      ensure
-        release_cctx(cctx)
-      end
+      bound = Zstd.compress_bound(src.size)
+      dst = Slice.new(GC.malloc_atomic(bound.to_u64).as(Pointer(UInt8)), bound)
+      written = Zstd.compress_into(src, dst, level)
+      dst[0, written]
+    rescue ex : Zstd::Error
+      raise Error.new(ex.message || "Zstd compression failed")
     end
 
     def self.decompress_zstd(src : Bytes, uncompressed_size : Int32) : Bytes
       return Bytes.empty if uncompressed_size == 0
       raise CorruptionError.new("Invalid uncompressed block size: #{uncompressed_size}") if uncompressed_size < 0
       dst = Slice.new(GC.malloc_atomic(uncompressed_size.to_u64).as(Pointer(UInt8)), uncompressed_size)
-      dctx = acquire_dctx
-      begin
-        res = LibLsmZstd.decompress_dctx(dctx, dst.to_unsafe.as(Void*), uncompressed_size.to_u64, src.to_unsafe.as(Void*), src.size.to_u64)
-        if LibLsmZstd.is_error(res) != 0_u32
-          raise CorruptionError.new("Zstd decompression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
-        end
-        unless res.to_i32 == uncompressed_size
-          raise CorruptionError.new("Zstd decompressed size mismatch: expected #{uncompressed_size}, got #{res}")
-        end
-        dst
-      ensure
-        release_dctx(dctx)
+      written = Zstd.decompress_into(src, dst)
+      unless written == uncompressed_size
+        raise CorruptionError.new("Zstd decompressed size mismatch: expected #{uncompressed_size}, got #{written}")
       end
+      dst
+    rescue ex : Zstd::Error
+      raise CorruptionError.new(ex.message || "Zstd decompression failed")
     end
 
     struct IndexEntry
@@ -265,7 +186,7 @@ module Lsm
     @last_seq : UInt64 = 0_u64
     @bytes_written = 0_u64
     @finished = false
-    @zstd_cctx : LibLsmZstd::CCtx = Pointer(Void).null
+    @zstd_cctx : LibZstd::CCtx = Pointer(Void).null
     @compress_buf : Bytes = Bytes.empty
 
     def initialize(
@@ -287,7 +208,7 @@ module Lsm
       @file = File.open(@tmp_path, "wb")
       @file.buffer_size = 65536
       if @compression.zstd?
-        @zstd_cctx = SSTable.acquire_cctx
+        @zstd_cctx = Zstd.acquire_cctx
       end
 
       begin
@@ -505,7 +426,7 @@ module Lsm
 
     private def release_zstd_cctx! : Nil
       unless @zstd_cctx.null?
-        SSTable.release_cctx(@zstd_cctx)
+        Zstd.release_cctx(@zstd_cctx)
         @zstd_cctx = Pointer(Void).null
       end
     end
@@ -521,17 +442,17 @@ module Lsm
       comp_len = 0
 
       if @compression.zstd? && raw_len > 0
-        bound = LibLsmZstd.compress_bound(raw_len.to_u64).to_i32
+        bound = Zstd.compress_bound(raw_len)
         needed_cbuf = SSTable::V2_BLOCK_HEADER_SIZE + bound
         if needed_cbuf > @compress_buf.size
           @compress_buf = Slice.new(GC.malloc_atomic(needed_cbuf.to_u64).as(Pointer(UInt8)), needed_cbuf)
         end
         cctx = @zstd_cctx
         if cctx.null?
-          cctx = SSTable.acquire_cctx
+          cctx = Zstd.acquire_cctx
           @zstd_cctx = cctx
         end
-        res = LibLsmZstd.compress_cctx(
+        res = LibZstd.compress_cctx(
           cctx,
           (@compress_buf.to_unsafe + SSTable::V2_BLOCK_HEADER_SIZE).as(Void*),
           bound.to_u64,
@@ -539,8 +460,8 @@ module Lsm
           raw_len.to_u64,
           @zstd_level,
         )
-        if LibLsmZstd.is_error(res) != 0_u32
-          raise Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        if LibZstd.is_error(res) != 0_u32
+          raise Error.new("Zstd compression failed: #{String.new(LibZstd.get_error_name(res))}")
         end
         comp_len = res.to_i32
         use_compressed = comp_len < raw_len
