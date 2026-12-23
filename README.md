@@ -1,6 +1,6 @@
 # lsm
 
-Embedded pure-Crystal Log-Structured Merge-Tree (LSM) key-value storage engine with zero third-party Crystal dependencies (stdlib + system `libzstd` for optional SSTable block compression).
+Embedded pure-Crystal Log-Structured Merge-Tree (LSM) key-value storage engine built on `algo-cr/bloom-filter` and `algo-cr/lru-cache` (plus system `libzstd` for optional SSTable block compression).
 
 ## Features
 

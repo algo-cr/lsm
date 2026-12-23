@@ -1341,7 +1341,7 @@ module Lsm
       decoded_index = decode_index(index_bytes, fsize, verify_crc: false)
 
       bloom_bytes = read_raw_slice(file, mmap_ptr, fsize, bloom_offset, bloom_size)
-      decoded_bloom = BloomFilter.from_bytes(bloom_bytes)
+      decoded_bloom = decode_bloom_filter(bloom_bytes)
 
       fk = decoded_index.empty? ? Bytes.empty : decoded_index[0].first_key
       lk = if decoded_index.empty?
@@ -1392,7 +1392,7 @@ module Lsm
       unless Digest::CRC32.checksum(bloom_payload) == stored_bcrc
         raise CorruptionError.new("Corrupted SSTable Bloom filter CRC32 in #{@path}")
       end
-      decoded_bloom = BloomFilter.from_bytes(bloom_payload)
+      decoded_bloom = decode_bloom_filter(bloom_payload)
 
       decoded_rts = if range_del_size > 0
                       rd_raw = read_raw_slice(file, mmap_ptr, fsize, range_del_offset, range_del_size)
@@ -1598,6 +1598,12 @@ module Lsm
       {% else %}
         ptr.as(Pointer(UInt64)).value
       {% end %}
+    end
+
+    private def decode_bloom_filter(bytes : Bytes) : BloomFilter
+      BloomFilter.from_bytes(bytes)
+    rescue ex : ::BloomFilter::Error
+      raise CorruptionError.new(ex.message)
     end
 
     private def decode_index(raw : Bytes, fsize : Int64, verify_crc : Bool) : Array(SSTable::IndexEntry)

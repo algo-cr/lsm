@@ -32,6 +32,17 @@ jobs:
         with:
           crystal: "1.22.3"
 
+      - name: Configure git auth for algo-cr shards
+        env:
+          SHARDS_TOKEN: ${{ secrets.SHARDS_TOKEN }}
+        run: |
+          if [ -n "$SHARDS_TOKEN" ]; then
+            git config --global url."https://x-access-token:${SHARDS_TOKEN}@github.com/algo-cr/".insteadOf "https://github.com/algo-cr/"
+          fi
+
+      - name: Install dependencies
+        run: shards install
+
       - name: Check Crystal code formatting
         if: matrix.mode == 'standard'
         run: crystal tool format --check src spec bench
