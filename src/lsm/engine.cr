@@ -9,24 +9,50 @@ require "./sstable"
 module Lsm
   # Atomic batch of `put`, `delete`, and `delete_range` mutations committed as
   # a single CRC32-checksummed WAL record and applied atomically to `Engine`.
+  #
+  # ```
+  # batch = Lsm::WriteBatch.new
+  # batch.put("user:1".to_slice, "alice".to_slice)
+  # batch.delete("user:2".to_slice)
+  # batch.delete_range("tmp:0".to_slice, "tmp:9".to_slice)
+  # engine.write(batch)
+  # ```
   class WriteBatch
+    # Operation discriminant encoded for each mutation in a `WriteBatch`.
     enum OpKind : UInt8
-      Put         = 1
-      Delete      = 2
+      # Point insertion or overwrite.
+      Put = 1
+
+      # Point deletion (tombstone).
+      Delete = 2
+
+      # Half-open range deletion `[start_key, end_key)`.
       DeleteRange = 3
     end
 
+    # Single decoded operation inside a `WriteBatch`.
     struct Op
+      # Operation kind (`Put`, `Delete`, or `DeleteRange`).
       getter kind : OpKind
+
+      # Target key (or range start key for `OpKind::DeleteRange`).
       getter key : Bytes
+
+      # Value bytes (or range end key for `OpKind::DeleteRange`; empty for `OpKind::Delete`).
       getter value : Bytes
 
+      # Creates a new `Op` record.
       def initialize(@kind : OpKind, @key : Bytes, @value : Bytes = Bytes.empty)
       end
     end
 
-    HEADER_SIZE      =    4
-    OP_HEADER_SIZE   =    9 # kind (1) + klen (4) + vlen (4)
+    # Byte size of the batch header storing the operation count (`UInt32 LE`).
+    HEADER_SIZE = 4
+
+    # Byte size of each per-operation header (`kind` + `key_len` + `val_len`).
+    OP_HEADER_SIZE = 9
+
+    # Default initial internal buffer capacity in bytes.
     INITIAL_CAPACITY = 4096
 
     @buf_ptr : Pointer(UInt8)
@@ -34,47 +60,57 @@ module Lsm
     @pos : Int32 = HEADER_SIZE
     @count : Int32 = 0
 
+    # Creates an empty `WriteBatch` with an initial buffer of at least
+    # `initial_capacity` bytes (clamped to a minimum of 64 bytes).
     def initialize(initial_capacity : Int32 = INITIAL_CAPACITY)
       cap = initial_capacity < 64 ? 64 : initial_capacity
       @buf_ptr = GC.malloc_atomic(cap.to_u64).as(Pointer(UInt8))
       @buf_cap = cap
     end
 
+    # Appends a key-value insertion/overwrite to the batch and returns `self`.
     def put(key : Bytes, value : Bytes) : self
       append_op(OpKind::Put, key, value)
       self
     end
 
+    # Appends a point deletion tombstone for `key` to the batch and returns `self`.
     def delete(key : Bytes) : self
       append_op(OpKind::Delete, key, Bytes.empty)
       self
     end
 
+    # Appends a half-open range deletion `[start_key, end_key)` to the batch
+    # and returns `self`. No-op if `start_key >= end_key`.
     def delete_range(start_key : Bytes, end_key : Bytes) : self
       return self if Lsm.compare_bytes(start_key, end_key) >= 0
       append_op(OpKind::DeleteRange, start_key, end_key)
       self
     end
 
+    # Returns the number of queued operations in the batch.
     def size : Int32
       @count
     end
 
+    # Returns `true` if no operations have been added to the batch.
     def empty? : Bool
       @count == 0
     end
 
+    # Resets the batch to empty while retaining its allocated buffer capacity.
     def clear : Nil
       @pos = HEADER_SIZE
       @count = 0
     end
 
+    # Decodes and returns all queued operations as an `Array(Op)`.
     def ops : Array(Op)
       return [] of Op if @count == 0
       WriteBatch.decode(encoded_slice)
     end
 
-    # Returns a zero-copy view of the WAL-encoded payload (valid until next mutation).
+    # :nodoc:
     protected def encoded_slice : Bytes
       ptr = @buf_ptr
       {% if flag?(:big_endian) %}
@@ -85,7 +121,7 @@ module Lsm
       Slice.new(ptr, @pos)
     end
 
-    # Zero-allocation iterator yielding `(kind, key_slice, val_slice)` directly from `@buf_ptr`.
+    # :nodoc:
     protected def each_op(& : OpKind, Bytes, Bytes ->) : Nil
       ptr = @buf_ptr
       offset = HEADER_SIZE
@@ -121,6 +157,9 @@ module Lsm
       dst
     end
 
+    # Decodes a binary payload produced by `#encode` back into an `Array(Op)`.
+    # Raises `Lsm::CorruptionError` if the payload is truncated or contains an
+    # invalid operation discriminant.
     def self.decode(payload : Bytes) : Array(Op)
       raise CorruptionError.new("Truncated WriteBatch payload") if payload.size < 4
       count = IO::ByteFormat::LittleEndian.decode(UInt32, payload[0, 4]).to_i32
@@ -187,9 +226,14 @@ module Lsm
   # backed by atomic SOA buffers so Boehm GC scans only O(slabs) pointers
   # instead of O(entries) interior pointers, eliminating GC mark pauses.
   class MemTable
-    ENTRY_OVERHEAD =  32_i64
-    SLAB_SIZE      = 262_144 # 256 KB reusable byte slabs
-    INITIAL_CAP    =     512
+    # Estimated per-entry metadata overhead in bytes counted toward `#byte_size`.
+    ENTRY_OVERHEAD = 32_i64
+
+    # :nodoc:
+    SLAB_SIZE = 262_144
+
+    # :nodoc:
+    INITIAL_CAP = 512
 
     private LOC_TOMBSTONE = 1_u64 << 63
     private LOC_OVERSIZED = 1_u64 << 62
@@ -209,7 +253,10 @@ module Lsm
       end
     end
 
+    # Approximate total memory usage of stored entries and tombstones in bytes.
     getter byte_size : Int64 = 0_i64
+
+    # Range tombstones currently buffered in this `MemTable`.
     getter range_tombstones = [] of RangeTombstone
 
     @key_locs : Pointer(UInt64)
@@ -236,6 +283,8 @@ module Lsm
     @has_bounds : Bool = false
     @is_sorted : Bool = true
 
+    # Creates an empty `MemTable` with a hash table sized to the next power of
+    # two `>= initial_buckets`.
     def initialize(initial_buckets : Int32 = 1024)
       cap = 16
       while cap < initial_buckets
@@ -254,15 +303,17 @@ module Lsm
       @oversized = [] of Bytes
     end
 
+    # Returns the number of buffered point entries (including MVCC versions and tombstones).
     def size : Int32
       @len
     end
 
+    # Returns `true` if the `MemTable` contains no point entries and no range tombstones.
     def empty? : Bool
       @len == 0 && @range_tombstones.empty?
     end
 
-    # Pre-grows entry arrays and hash table buckets ahead of a batch write.
+    # :nodoc:
     protected def reserve_additional(add_count : Int32) : Nil
       return if add_count <= 0
       needed = @len + add_count
@@ -277,6 +328,9 @@ module Lsm
       end
     end
 
+    # Inserts or updates `key` with `value` at MVCC sequence number `seq`.
+    # When `keep_history` is `true` and `seq` advances, older versions are
+    # chained for active snapshots instead of overwritten in place.
     def put(key : Bytes, value : Bytes, seq : UInt64 = 0_u64, keep_history : Bool = false) : Nil
       # Fast path for strictly ascending unique inserts (sequential & sorted batch ingestion)
       if @has_bounds && @is_sorted && Lsm.compare_ptr(key.to_unsafe, key.size, @max_key_ptr, @max_key_len) > 0
@@ -381,6 +435,8 @@ module Lsm
       end
     end
 
+    # Records a point deletion tombstone for `key` at MVCC sequence number `seq`.
+    # Preserves older versions when `keep_history` is `true`.
     def delete(key : Bytes, seq : UInt64 = 0_u64, keep_history : Bool = false) : Nil
       h32 = fast_hash(key).to_u32!.to_u64
       slot, existing = find_slot(key, h32)
@@ -410,6 +466,8 @@ module Lsm
       end
     end
 
+    # Records a half-open range tombstone `[start_key, end_key)` at `seq`.
+    # No-op if `start_key >= end_key`.
     def delete_range(start_key : Bytes, end_key : Bytes, seq : UInt64) : Nil
       return if Lsm.compare_bytes(start_key, end_key) >= 0
       sk = resolve_bytes(arena_copy_loc(start_key))
@@ -443,6 +501,8 @@ module Lsm
       {false, nil, 0_u64}
     end
 
+    # Returns the highest sequence number of any buffered range tombstone
+    # covering `key` with `rt.seq <= read_seq`, or `0_u64` if none covers `key`.
     def covering_range_tombstone_seq(key : Bytes, read_seq : UInt64 = UInt64::MAX) : UInt64
       return 0_u64 if @range_tombstones.empty?
       max_rt = 0_u64
@@ -455,13 +515,14 @@ module Lsm
       max_rt
     end
 
-    # Yields all entries ordered by `(key ASC, seq DESC)`.
+    # :nodoc:
     protected def each_sorted_entry(& : Bytes, Bytes? ->) : Nil
       each_sorted_entry_with_seq do |k, v, _seq|
         yield k, v
       end
     end
 
+    # :nodoc:
     protected def each_sorted_entry_with_seq(& : Bytes, Bytes?, UInt64 ->) : Nil
       n = @len
       return if n == 0
@@ -571,6 +632,7 @@ module Lsm
       sorted_entries_with_seq(start_key, end_key, end_inclusive).map { |k, v, _| {k, v} }
     end
 
+    # :nodoc:
     protected def sorted_entries_with_seq(
       start_key : Bytes? = nil,
       end_key : Bytes? = nil,
@@ -658,6 +720,7 @@ module Lsm
       result
     end
 
+    # Empties the `MemTable` and resets byte accounting while reusing allocated slabs.
     def clear : Nil
       @len = 0
       @range_tombstones.clear
@@ -900,28 +963,42 @@ module Lsm
   # Point-in-time consistent MVCC `Snapshot` handle on `Lsm::Engine`.
   # Prevents compaction from discarding versions or tombstones visible at `#seq`
   # until `#release` is called.
+  #
+  # ```
+  # engine.snapshot do |snap|
+  #   engine.put("k".to_slice, "new".to_slice)
+  #   snap.get("k".to_slice) # sees value as of snap.seq
+  # end
+  # ```
   class Snapshot
+    # MVCC sequence number captured when this snapshot was created.
     getter seq : UInt64
 
     @engine : Engine
     @released = Atomic(Bool).new(false)
 
+    # :nodoc:
     protected def initialize(@engine : Engine, @seq : UInt64)
     end
 
+    # Returns `true` if `#release` has been called on this snapshot.
     def released? : Bool
       @released.get
     end
 
+    # :nodoc:
     def finalize : Nil
       release
     end
 
+    # Retrieves the live value for `key` visible at `#seq`, or `nil` if absent or deleted.
     def get(key : Bytes) : Bytes?
       ensure_active!
       @engine.get_at(key, @seq)
     end
 
+    # Scans live `{key, value}` pairs in `[start_key, end_key)` (or inclusive
+    # when `end_inclusive` is `true`) visible at `#seq` in ascending key order.
     def scan(
       start_key : Bytes? = nil,
       end_key : Bytes? = nil,
@@ -931,6 +1008,7 @@ module Lsm
       @engine.scan_at(start_key, end_key, end_inclusive, @seq)
     end
 
+    # Alias for `#scan`.
     def range(
       start_key : Bytes? = nil,
       end_key : Bytes? = nil,
@@ -939,11 +1017,13 @@ module Lsm
       scan(start_key, end_key, end_inclusive)
     end
 
+    # Returns all live `{key, value}` pairs whose keys start with `prefix` visible at `#seq`.
     def scan_prefix(prefix : Bytes) : Array({Bytes, Bytes})
       return scan if prefix.empty?
       scan(prefix, Lsm.prefix_upper_bound(prefix), end_inclusive: false)
     end
 
+    # Opens a lazy bidirectional `Iterator` pinned to this snapshot's `#seq`.
     def iterator(
       start_key : Bytes? = nil,
       end_key : Bytes? = nil,
@@ -953,6 +1033,8 @@ module Lsm
       @engine.iterator(start_key, end_key, end_inclusive, read_seq: @seq)
     end
 
+    # Releases this snapshot so future compactions may reclaim obsolete versions
+    # and tombstones at or below `#seq`. Idempotent.
     def release : Nil
       return if @released.swap(true)
       @engine.release_snapshot_seq(@seq)
@@ -966,6 +1048,22 @@ module Lsm
   # Lazy streaming iterator over an `Lsm::Engine` (or `Snapshot`) supporting
   # forward (`seek_to_first`, `seek`, `next`) and reverse (`seek_to_last`,
   # `seek_for_prev`, `prev`) traversal in O(K * block_size) memory.
+  #
+  # Always call `#close` when finished to release pinned SSTable readers and
+  # any internally owned snapshot.
+  #
+  # ```
+  # iter = engine.iterator(start_key: "a".to_slice, end_key: "z".to_slice)
+  # begin
+  #   iter.seek_to_first
+  #   while iter.valid?
+  #     puts "#{String.new(iter.key)} => #{String.new(iter.value)}"
+  #     iter.next
+  #   end
+  # ensure
+  #   iter.close
+  # end
+  # ```
   class Iterator
     # Unified internal source wrapping either an in-memory sorted array (MemTable)
     # or a lazy block-at-a-time `SSTableIterator`.
@@ -1114,6 +1212,7 @@ module Lsm
       Reverse
     end
 
+    # :nodoc:
     OUT_SLAB_SIZE = 65_536
 
     @sources : Array(Source) # Ordered newest-first (priority 0 = MemTable, then L0 newest->oldest, L1, L2...)
@@ -1132,6 +1231,7 @@ module Lsm
     @out_slab : Bytes = Bytes.empty
     @out_pos : Int32 = 0
 
+    # :nodoc:
     protected def initialize(
       mem_entries : Array({Bytes, Bytes?, UInt64}),
       sst_readers : Array(SSTableReader),
@@ -1156,28 +1256,34 @@ module Lsm
       end
     end
 
+    # :nodoc:
     def finalize : Nil
       close
     end
 
+    # Returns `true` if the iterator is open and positioned at a live entry.
     def valid? : Bool
       @valid && !@closed
     end
 
+    # Returns `true` after `#close` has been called.
     def closed? : Bool
       @closed
     end
 
+    # Returns the key bytes of the current live entry. Raises `Lsm::Error` if not `#valid?`.
     def key : Bytes
       raise Error.new("Lsm::Iterator is not positioned at a valid entry") unless valid?
       @cur_key
     end
 
+    # Returns the value bytes of the current live entry. Raises `Lsm::Error` if not `#valid?`.
     def value : Bytes
       raise Error.new("Lsm::Iterator is not positioned at a valid entry") unless valid?
       @cur_val
     end
 
+    # Positions the iterator at the first live key within its configured bounds.
     def seek_to_first : Nil
       ensure_open!
       materialize_single_reader!
@@ -1190,6 +1296,7 @@ module Lsm
       advance_forward!
     end
 
+    # Positions the iterator at the first live key `>= target` within its configured bounds.
     def seek(target : Bytes) : Nil
       ensure_open!
       materialize_single_reader!
@@ -1203,6 +1310,7 @@ module Lsm
       advance_forward!
     end
 
+    # Positions the iterator at the last live key within its configured bounds for reverse traversal.
     def seek_to_last : Nil
       ensure_open!
       materialize_single_reader!
@@ -1223,6 +1331,7 @@ module Lsm
       advance_reverse!
     end
 
+    # Positions the iterator at the last live key `<= target` within its configured bounds.
     def seek_for_prev(target : Bytes) : Nil
       ensure_open!
       materialize_single_reader!
@@ -1247,6 +1356,8 @@ module Lsm
       advance_reverse!
     end
 
+    # Advances to the next live entry in ascending key order (reversing direction
+    # automatically if previously moving backward).
     def next : Nil
       ensure_open!
       return unless @valid
@@ -1263,6 +1374,8 @@ module Lsm
       advance_forward!
     end
 
+    # Moves to the previous live entry in descending key order (reversing direction
+    # automatically if previously moving forward).
     def prev : Nil
       ensure_open!
       return unless @valid
@@ -1279,6 +1392,7 @@ module Lsm
       advance_reverse!
     end
 
+    # Iterates forward over all live `{key, value}` pairs within the iterator's bounds.
     def each(& : Bytes, Bytes ->) : Nil
       ensure_open!
       if r = @single_reader
@@ -1302,6 +1416,8 @@ module Lsm
       end
     end
 
+    # Closes the iterator, releasing all pinned `SSTableReader`s and any owned `Snapshot`.
+    # Idempotent.
     def close : Nil
       return if @closed
       @closed = true
@@ -1521,14 +1637,42 @@ module Lsm
   # - Bounded LRU `BlockCache` shared across all SSTable readers
   # - Monotonic sequence numbers, MVCC `Snapshot`s, lazy forward/reverse `Iterator`
   # - Range tombstones (`delete_range`), atomic `WriteBatch`, optional Zstd compression
+  #
+  # ```
+  # engine = Lsm::Engine.new("/tmp/lsm-db", compression: Lsm::Compression::Zstd, fsync: true)
+  # begin
+  #   engine.put("a".to_slice, "1".to_slice)
+  #   engine.put("b".to_slice, "2".to_slice)
+  #   engine.get("a".to_slice) # => Bytes for "1"
+  #
+  #   engine.scan_prefix("a".to_slice) # => [{Bytes["a"], Bytes["1"]}]
+  #   engine.flush
+  #   engine.compact
+  # ensure
+  #   engine.close
+  # end
+  # ```
   class Engine
-    WAL_FILENAME               = "wal.log"
-    DEFAULT_MEMTABLE_LIMIT     = 4_i64 * 1024 * 1024
+    # Default WAL filename stored inside the engine directory.
+    WAL_FILENAME = "wal.log"
+
+    # Default MemTable flush threshold in bytes (4 MiB).
+    DEFAULT_MEMTABLE_LIMIT = 4_i64 * 1024 * 1024
+
+    # Default L0 SSTable count that triggers automatic L0 -> L1 compaction.
     DEFAULT_L0_COMPACTION_TRIG = 6
-    DEFAULT_LEVEL_BASE_BYTES   = 10_i64 * 1024 * 1024
-    DEFAULT_LEVEL_MULTIPLIER   = 10
-    DEFAULT_TARGET_FILE_SIZE   = 2_i64 * 1024 * 1024
-    DEFAULT_BLOCK_CACHE_BYTES  = BlockCache::DEFAULT_CAPACITY_BYTES
+
+    # Default maximum byte size for level 1 before spilling into level 2 (10 MiB).
+    DEFAULT_LEVEL_BASE_BYTES = 10_i64 * 1024 * 1024
+
+    # Default size growth factor between consecutive levels (`L(i+1) = L(i) * multiplier`).
+    DEFAULT_LEVEL_MULTIPLIER = 10
+
+    # Default target byte size for individual output SSTables produced by leveled compaction (2 MiB).
+    DEFAULT_TARGET_FILE_SIZE = 2_i64 * 1024 * 1024
+
+    # Default capacity in bytes for the engine's `BlockCache` (32 MiB).
+    DEFAULT_BLOCK_CACHE_BYTES = BlockCache::DEFAULT_CAPACITY_BYTES
 
     private struct LevelTable
       getter id : UInt64
@@ -1549,14 +1693,31 @@ module Lsm
       end
     end
 
+    # Root directory where WAL, SSTables, and `MANIFEST` files are stored.
     getter dir : String
+
+    # Byte threshold at which the active `MemTable` automatically flushes to L0.
     getter memtable_limit : Int64
+
+    # Target uncompressed SSTable data block size in bytes.
     getter block_size : Int32
+
+    # Bloom filter bits per key configured for newly written SSTables.
     getter bits_per_key : Int32
+
+    # Returns `true` if WAL appends and SSTable flushes perform durable `fsync`.
     getter? fsync : Bool
+
+    # Returns `true` after `#close` has been called.
     getter? closed : Bool = false
+
+    # Block compression codec used for newly written SSTables.
     getter compression : Compression
+
+    # Shared bounded LRU `BlockCache` used by all `SSTableReader`s in this engine.
     getter block_cache : BlockCache
+
+    # Number of L0 SSTables that triggers automatic L0 -> L1 compaction.
     getter l0_compaction_trigger : Int32
 
     @mutex = Sync::RWLock.new
@@ -1573,6 +1734,24 @@ module Lsm
     @target_file_size : Int64
     @wal : WriteAheadLog
 
+    # Opens (or initializes) an `Lsm::Engine` rooted at `dir`.
+    #
+    # On open, recovers committed SSTables from `MANIFEST` + `CURRENT` (or
+    # migrates a legacy pre-MANIFEST directory), removes leftover `.tmp` and
+    # orphan `.sst` files, and replays `wal.log` while repairing any torn tail.
+    #
+    # - `dir`: storage directory path (created if it does not exist).
+    # - `memtable_limit`: byte size threshold triggering automatic MemTable flush.
+    # - `block_size`: target uncompressed SSTable block size in bytes.
+    # - `bits_per_key`: Bloom filter bits per key for new SSTables.
+    # - `fsync`: enables durable `msync(MS_SYNC)` + `fsync` on WAL writes and SSTable flushes.
+    # - `compression`: block compression codec (`Compression::None` or `Compression::Zstd`).
+    # - `block_cache`: optional external `BlockCache` to share across engines.
+    # - `block_cache_bytes`: capacity of the default `BlockCache` when `block_cache` is `nil`.
+    # - `l0_compaction_trigger`: L0 SSTable count threshold for automatic L0 -> L1 compaction.
+    # - `level_base_bytes`: target max size in bytes for L1.
+    # - `level_multiplier`: geometric level size multiplier for L2+.
+    # - `target_file_size`: target output SSTable size in bytes during leveled compaction.
     def initialize(
       @dir : String,
       @memtable_limit : Int64 = DEFAULT_MEMTABLE_LIMIT,
@@ -1834,6 +2013,7 @@ module Lsm
       scan(prefix, Lsm.prefix_upper_bound(prefix), end_inclusive: false)
     end
 
+    # :nodoc:
     protected def scan_at(
       start_key : Bytes?,
       end_key : Bytes?,
@@ -2015,6 +2195,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     protected def release_snapshot_seq(seq : UInt64) : Nil
       @snapshots_mutex.synchronize do
         if idx = @active_snapshots.index(seq)

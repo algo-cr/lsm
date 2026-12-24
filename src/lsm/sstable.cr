@@ -12,20 +12,32 @@ require "./manifest"
 module Lsm
   # Block compression codec for SSTable v2 data blocks.
   enum Compression : UInt8
+    # Store data blocks uncompressed.
     None = 0
+
+    # Compress data blocks using Zstandard (`compress-cr/zstd`).
     Zstd = 1
   end
 
   # Half-open range tombstone `[start_key, end_key)` deleting all versions of
   # keys in `[start_key, end_key)` with `entry_seq <= seq`.
   struct RangeTombstone
+    # Inclusive lower bound of the deleted key range.
     getter start_key : Bytes
+
+    # Exclusive upper bound of the deleted key range.
     getter end_key : Bytes
+
+    # MVCC sequence number at which this range tombstone was written.
     getter seq : UInt64
 
+    # Creates a new half-open range tombstone `[start_key, end_key)` at `seq`.
     def initialize(@start_key : Bytes, @end_key : Bytes, @seq : UInt64)
     end
 
+    # Returns `true` if this range tombstone is visible at `read_seq` and
+    # shadows `key` at `entry_seq` (`start_key <= key < end_key` and
+    # `entry_seq <= seq <= read_seq`).
     @[AlwaysInline]
     def covers?(key : Bytes, entry_seq : UInt64 = 0_u64, read_seq : UInt64 = UInt64::MAX) : Bool
       return false if @seq > read_seq
@@ -33,6 +45,8 @@ module Lsm
       Lsm.compare_bytes(key, @start_key) >= 0 && Lsm.compare_bytes(key, @end_key) < 0
     end
 
+    # Returns `true` if `[start_key, end_key)` overlaps the closed key interval
+    # `[min_key, max_key]`.
     @[AlwaysInline]
     def overlaps_range?(min_key : Bytes, max_key : Bytes) : Bool
       return false if min_key.empty? && max_key.empty?
@@ -83,27 +97,57 @@ module Lsm
   #   magic:            "LSST" (4)
   # ```
   module SSTable
-    MAGIC                = "LSST".to_slice
-    FORMAT_VERSION_V1    = 1_u32
-    FORMAT_VERSION_V2    = 2_u32
-    FORMAT_VERSION       = FORMAT_VERSION_V2
-    HEADER_SIZE          =  8
-    V1_FOOTER_SIZE       = 40
-    V2_FOOTER_SIZE       = 64
-    FOOTER_SIZE          = V2_FOOTER_SIZE
-    V1_ENTRY_HEADER_SIZE =    9 # flags (1) + key_len (4) + val_len (4)
-    V2_ENTRY_HEADER_SIZE =   17 # flags (1) + seq (8) + key_len (4) + val_len (4)
-    V2_BLOCK_HEADER_SIZE =    9 # compression (1) + uncompressed_size (4) + crc32 (4)
-    FLAG_VALUE           = 0_u8
-    FLAG_TOMBSTONE       = 1_u8
-    DEFAULT_BLOCK_SIZE   = 4096
+    # Four-byte magic marker (`"LSST"`) present in SSTable headers and footers.
+    MAGIC = "LSST".to_slice
+
+    # Legacy SSTable format version 1 (uncompressed blocks, no sequence numbers).
+    FORMAT_VERSION_V1 = 1_u32
+
+    # Current SSTable format version 2 (per-block CRC32, optional Zstd, MVCC sequence numbers, range tombstones).
+    FORMAT_VERSION_V2 = 2_u32
+
+    # Default SSTable format version written by `SSTableWriter`.
+    FORMAT_VERSION = FORMAT_VERSION_V2
+
+    # Fixed byte size of the SSTable file header (`magic` + `version`).
+    HEADER_SIZE = 8
+
+    # Fixed byte size of the v1 SSTable footer.
+    V1_FOOTER_SIZE = 40
+
+    # Fixed byte size of the v2 SSTable footer.
+    V2_FOOTER_SIZE = 64
+
+    # Fixed byte size of the current SSTable footer (`V2_FOOTER_SIZE`).
+    FOOTER_SIZE = V2_FOOTER_SIZE
+
+    # Fixed byte size of a v1 entry header (`flags` + `key_len` + `val_len`).
+    V1_ENTRY_HEADER_SIZE = 9
+
+    # Fixed byte size of a v2 entry header (`flags` + `seq` + `key_len` + `val_len`).
+    V2_ENTRY_HEADER_SIZE = 17
+
+    # Fixed byte size of a v2 data block header (`compression` + `uncompressed_size` + `crc32`).
+    V2_BLOCK_HEADER_SIZE = 9
+
+    # Entry flag byte indicating a live key-value entry.
+    FLAG_VALUE = 0_u8
+
+    # Entry flag byte indicating a point deletion tombstone.
+    FLAG_TOMBSTONE = 1_u8
+
+    # Default target uncompressed data block size in bytes (4 KiB).
+    DEFAULT_BLOCK_SIZE = 4096
 
     @@next_cache_id = Atomic(UInt64).new(1_u64)
 
+    # :nodoc:
     def self.allocate_cache_id : UInt64
       @@next_cache_id.add(1_u64)
     end
 
+    # Compresses `src` using Zstandard at compression `level` (default `3`).
+    # Raises `Lsm::Error` if libzstd reports an error.
     def self.compress_zstd(src : Bytes, level : Int32 = 3) : Bytes
       return Bytes.empty if src.empty?
       bound = Zstd.compress_bound(src.size)
@@ -114,6 +158,9 @@ module Lsm
       raise Error.new(ex.message || "Zstd compression failed")
     end
 
+    # Decompresses Zstandard-compressed bytes `src` expecting exactly
+    # `uncompressed_size` output bytes. Raises `Lsm::CorruptionError` on size
+    # mismatch or decompression failure.
     def self.decompress_zstd(src : Bytes, uncompressed_size : Int32) : Bytes
       return Bytes.empty if uncompressed_size == 0
       raise CorruptionError.new("Invalid uncompressed block size: #{uncompressed_size}") if uncompressed_size < 0
@@ -127,12 +174,21 @@ module Lsm
       raise CorruptionError.new(ex.message || "Zstd decompression failed")
     end
 
+    # Sparse index entry locating a single data block within an SSTable file.
     struct IndexEntry
+      # First (smallest) key stored in the indexed data block.
       getter first_key : Bytes
+
+      # Byte offset of the block from the start of the SSTable file.
       getter block_offset : UInt64
+
+      # On-disk byte length of the block (header + payload).
       getter block_size : UInt32
+
+      # Number of key-value / tombstone entries encoded in the block.
       getter entry_count : UInt32
 
+      # Creates a new sparse block `IndexEntry`.
       def initialize(
         @first_key : Bytes,
         @block_offset : UInt64,
@@ -142,20 +198,29 @@ module Lsm
       end
     end
 
+    # Lightweight view of a single decoded SSTable entry (live value or tombstone).
     struct EntryView
+      # User key bytes.
       getter key : Bytes
+
+      # Value bytes, or `nil` when this entry is a tombstone.
       getter value : Bytes?
+
+      # MVCC sequence number (`0` for v1 SSTables).
       getter seq : UInt64
 
+      # Creates a new `EntryView`.
       def initialize(@key : Bytes, @value : Bytes?, @seq : UInt64 = 0_u64)
       end
 
+      # Returns `true` if this entry represents a deletion tombstone (`value.nil?`).
       def tombstone? : Bool
         @value.nil?
       end
     end
   end
 
+  # Shorthand alias for `SSTable`.
   alias Sstable = SSTable
 
   # Streams sorted key-value / tombstone entries to a temporary file, builds
@@ -163,10 +228,24 @@ module Lsm
   # sparse block index, `BloomFilter`, and range tombstone block, writes the
   # checksummed v2 footer, atomically renames into place, and fsyncs the parent
   # directory on `#finish`.
+  #
+  # ```
+  # writer = Lsm::SSTableWriter.new("/tmp/0001.sst", compression: Lsm::Compression::Zstd)
+  # writer.add("a".to_slice, "1".to_slice, seq: 1_u64)
+  # writer.add("b".to_slice, nil, seq: 2_u64) # tombstone
+  # writer.finish
+  # ```
   class SSTableWriter
+    # Final destination filesystem path of the SSTable.
     getter path : String
+
+    # Total number of entries added so far.
     getter entry_count : UInt64 = 0_u64
+
+    # Highest MVCC sequence number recorded in this SSTable so far.
     getter max_seq : UInt64 = 0_u64
+
+    # Configured block compression codec.
     getter compression : Compression
 
     @tmp_path : String
@@ -189,6 +268,15 @@ module Lsm
     @zstd_cctx : LibZstd::CCtx = Pointer(Void).null
     @compress_buf : Bytes = Bytes.empty
 
+    # Opens a new temporary SSTable file for writing and emits the v2 header.
+    #
+    # - `path`: final destination path (renamed atomically on `#finish`).
+    # - `expected_keys`: approximate unique key count used to size the `BloomFilter`.
+    # - `block_size`: target uncompressed data block size in bytes (must be `>= 64`).
+    # - `bits_per_key`: Bloom filter bits allocated per expected key.
+    # - `fsync`: when `true`, fsyncs both the file and parent directory on `#finish`.
+    # - `compression`: block compression codec (`Compression::None` or `Compression::Zstd`).
+    # - `zstd_level`: Zstandard compression level when `compression` is `Compression::Zstd`.
     def initialize(
       @path : String,
       expected_keys : Int32 = 1024,
@@ -224,6 +312,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     def finalize : Nil
       release_zstd_cctx!
     end
@@ -316,6 +405,7 @@ module Lsm
       @max_seq = seq if seq > @max_seq
     end
 
+    # Records an existing `RangeTombstone` in this SSTable.
     def add_range_tombstone(rt : RangeTombstone) : Nil
       add_range_tombstone(rt.start_key, rt.end_key, rt.seq)
     end
@@ -417,6 +507,8 @@ module Lsm
       end
     end
 
+    # Aborts writing, releases compression resources, and deletes the temporary file.
+    # Safe to call multiple times or after `#finish` (no-op if already finished).
     def abort : Nil
       return if @finished
       @finished = true
@@ -539,33 +631,44 @@ module Lsm
     @valid : Bool = false
     @closed : Bool = false
 
+    # Creates a streaming iterator pinned to `reader`.
+    # When `bypass_cache` is `true`, data blocks are decoded without polluting
+    # the shared `BlockCache` (used during compaction).
     def initialize(@reader : SSTableReader, @bypass_cache : Bool = false)
       @reader.acquire_reader!
     end
 
+    # :nodoc:
     def finalize : Nil
       close
     end
 
+    # Returns `true` if the iterator is open and positioned at a valid entry.
     def valid? : Bool
       @valid && !@closed
     end
 
+    # Returns the key bytes of the current entry. Raises `Lsm::Error` if not `#valid?`.
     def key : Bytes
       raise Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
       @cur_key
     end
 
+    # Returns the value bytes of the current entry, or `nil` if it is a tombstone.
+    # Raises `Lsm::Error` if not `#valid?`.
     def value : Bytes?
       raise Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
       @cur_val
     end
 
+    # Returns the MVCC sequence number of the current entry (`0` for v1 SSTables).
+    # Raises `Lsm::Error` if not `#valid?`.
     def seq : UInt64
       raise Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
       @cur_seq
     end
 
+    # Positions the iterator at the first entry in the SSTable.
     def seek_to_first : Nil
       ensure_open!
       if @reader.block_count == 0
@@ -582,6 +685,7 @@ module Lsm
       end
     end
 
+    # Positions the iterator at the last entry in the SSTable.
     def seek_to_last : Nil
       ensure_open!
       cnt = @reader.block_count
@@ -677,6 +781,7 @@ module Lsm
       @valid = false
     end
 
+    # Advances the iterator to the next entry in ascending order.
     def next : Nil
       ensure_open!
       return unless @valid
@@ -701,6 +806,7 @@ module Lsm
       end
     end
 
+    # Moves the iterator to the previous entry in descending order.
     def prev : Nil
       ensure_open!
       return unless @valid
@@ -720,6 +826,8 @@ module Lsm
       end
     end
 
+    # Closes the iterator and releases its reader pin on the underlying `SSTableReader`.
+    # Idempotent.
     def close : Nil
       return if @closed
       @closed = true
@@ -779,16 +887,46 @@ module Lsm
   # per-block IEEE CRC32 verification, optional Zstd decompression, shared
   # `BlockCache`, reference-counted safe `munmap`, min/max key bounds pruning,
   # Bloom filter rejection, and backward-compatible v1 + v2 format support.
+  #
+  # ```
+  # reader = Lsm::SSTableReader.open("/tmp/0001.sst")
+  # begin
+  #   found, val = reader.get("a".to_slice)
+  #   found # => true
+  #   val   # => Bytes for "1"
+  # ensure
+  #   reader.close
+  # end
+  # ```
   class SSTableReader
+    # Filesystem path of the SSTable file.
     getter path : String
+
+    # Total number of entries (values + tombstones) stored in this SSTable.
     getter entry_count : UInt64
+
+    # Total file size in bytes.
     getter file_size : Int64
+
+    # On-disk format version (`SSTable::FORMAT_VERSION_V1` or `SSTable::FORMAT_VERSION_V2`).
     getter format_version : UInt32
+
+    # Highest MVCC sequence number stored in this SSTable (`0` for v1).
     getter max_seq : UInt64
+
+    # Embedded `BloomFilter` used to short-circuit negative point lookups.
     getter bloom_filter : BloomFilter
+
+    # Range tombstones stored in this SSTable (empty for v1 SSTables).
     getter range_tombstones : Array(RangeTombstone)
+
+    # Smallest user key stored in this SSTable (empty if the table has no entries).
     getter first_key : Bytes
+
+    # Largest user key stored in this SSTable (empty if the table has no entries).
     getter last_key : Bytes
+
+    # Unique per-reader cache namespace identifier used in `BlockCache`.
     getter cache_id : UInt64
 
     @file : File
@@ -806,10 +944,15 @@ module Lsm
     @resources_freed : Bool = false
     @unlink_on_free : Bool = false
 
+    # Opens an existing SSTable file at `path`, validating its header, footer,
+    # sparse index, Bloom filter, and range tombstone checksums.
     def self.open(path : String, block_cache : BlockCache? = nil) : SSTableReader
       new(path, block_cache: block_cache)
     end
 
+    # Opens and verifies an SSTable at `path`, optionally backed by a shared `block_cache`.
+    # Raises `Lsm::CorruptionError` if the file header, footer, index, Bloom filter,
+    # or range tombstone block fails integrity checks.
     def initialize(@path : String, @block_cache : BlockCache? = nil)
       @cache_id = SSTable.allocate_cache_id
       file = File.open(@path, "rb")
@@ -907,6 +1050,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     def finalize : Nil
       unless @resources_freed
         @resources_freed = true
@@ -915,14 +1059,17 @@ module Lsm
       end
     end
 
+    # Returns `true` after `#close` has been requested on this reader.
     def closed? : Bool
       @state_mutex.synchronize { @close_requested }
     end
 
+    # Returns the number of data blocks in this SSTable.
     def block_count : Int32
       @index.size
     end
 
+    # Returns `true` if this SSTable contains one or more range tombstones.
     def has_range_tombstones? : Bool
       !@range_tombstones.empty?
     end
@@ -968,12 +1115,13 @@ module Lsm
       end
     end
 
-    # Point lookup reusing precomputed Bloom filter hashes `(h1, h2)`.
+    # :nodoc:
     protected def get_with_hashes(key : Bytes, h1 : UInt64, h2 : UInt64) : {Bool, Bytes?}
       found, val, _seq = get_at_with_hashes(key, h1, h2, UInt64::MAX)
       {found, val}
     end
 
+    # :nodoc:
     protected def get_at_with_hashes(key : Bytes, h1 : UInt64, h2 : UInt64, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
       with_reader_pin do
         return {false, nil, 0_u64} if @index.empty?
@@ -984,8 +1132,7 @@ module Lsm
       end
     end
 
-    # Fast path for `Lsm::Engine` which already holds the engine lock (preventing
-    # concurrent close/unmap) and has already verified `key_in_range?(key)`.
+    # :nodoc:
     protected def get_at_with_hashes_fast(key : Bytes, h1 : UInt64, h2 : UInt64, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
       return {false, nil, 0_u64} unless @bloom_filter.might_contain_hashes?(h1, h2)
       lookup_in_blocks_in_range(key, read_seq)
@@ -1009,6 +1156,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     protected def each_entry_with_seq(
       start_key : Bytes? = nil,
       end_key : Bytes? = nil,
@@ -1073,9 +1221,7 @@ module Lsm
       end
     end
 
-    # Fast zero-virtual-dispatch streaming scan for single-SSTable iterators
-    # (caller must hold a reader pin). Yields live `{key_slice, val_slice}`
-    # visible at `read_seq`, deduplicating MVCC versions and skipping tombstones.
+    # :nodoc:
     protected def each_live_entry_fast(
       start_key : Bytes?,
       end_key : Bytes?,
@@ -1257,6 +1403,7 @@ module Lsm
       free_resources! if should_free
     end
 
+    # :nodoc:
     protected def acquire_reader! : Nil
       @state_mutex.synchronize do
         raise Error.new("SSTableReader is closed") if @close_requested || @resources_freed
@@ -1264,6 +1411,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     protected def release_reader! : Nil
       should_free = false
       @state_mutex.synchronize do
@@ -1276,18 +1424,22 @@ module Lsm
       free_resources! if should_free
     end
 
+    # :nodoc:
     protected def index_entry(idx : Int32) : SSTable::IndexEntry
       @index[idx]
     end
 
+    # :nodoc:
     protected def find_block_for_key_internal(key : Bytes) : Int32
       find_block_for_key(key)
     end
 
+    # :nodoc:
     protected def read_verified_block_by_index(idx : Int32) : Bytes
       read_verified_block_unlocked(@index[idx])
     end
 
+    # :nodoc:
     protected def read_verified_block_uncached_by_index(idx : Int32) : Bytes
       meta = @index[idx]
       raw = read_file_region(meta.block_offset.to_i64, meta.block_size.to_i32)
@@ -1298,11 +1450,13 @@ module Lsm
       end
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def decode_entry_and_advance_internal(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64, Int32}
       decode_entry_and_advance(block_bytes, offset)
     end
 
+    # :nodoc:
     protected def parse_block_offsets(block_bytes : Bytes, count : UInt32, out_offsets : Array(Int32)) : Nil
       offset = 0
       len = block_bytes.size
@@ -1329,11 +1483,13 @@ module Lsm
       end
     end
 
+    # :nodoc:
     protected def decode_entry_at(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64}
       k, v, seq, _ = decode_entry_and_advance(block_bytes, offset)
       {k, v, seq}
     end
 
+    # :nodoc:
     @[AlwaysInline]
     protected def decode_key_at(block_bytes : Bytes, offset : Int32) : Bytes
       bptr = block_bytes.to_unsafe

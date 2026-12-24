@@ -30,22 +30,44 @@ module Lsm
   # [crc32: UInt32 LE]  # IEEE CRC32 over magic + version + payload_len + json_payload
   # ```
   module Manifest
-    MAGIC            = "LMAN".to_slice
-    FORMAT_VERSION   = 1_u32
-    HEADER_SIZE      =    12
-    TRAILER_SIZE     =     4
-    CURRENT_FILENAME = "CURRENT"
-    MANIFEST_PREFIX  = "MANIFEST-"
+    # Four-byte magic header (`"LMAN"`) identifying manifest files.
+    MAGIC = "LMAN".to_slice
 
+    # Current on-disk manifest binary format version.
+    FORMAT_VERSION = 1_u32
+
+    # Byte size of the manifest header (`magic` + `version` + `payload_len`).
+    HEADER_SIZE = 12
+
+    # Byte size of the trailing IEEE CRC32 checksum.
+    TRAILER_SIZE = 4
+
+    # Pointer file name recording the active `MANIFEST-NNNNNN` file.
+    CURRENT_FILENAME = "CURRENT"
+
+    # Filename prefix for versioned manifest snapshots.
+    MANIFEST_PREFIX = "MANIFEST-"
+
+    # Metadata entry describing a single live SSTable committed in a `Manifest::State`.
     struct TableMeta
       include JSON::Serializable
 
+      # Unique monotonic numeric identifier of the SSTable.
       getter id : UInt64
+
+      # LSM level containing this SSTable (`0` for L0, `1` for L1, etc.).
       getter level : Int32
+
+      # Basename of the `.sst` file within the engine directory.
       getter file_name : String
+
+      # On-disk size of the SSTable file in bytes.
       getter file_size : Int64
+
+      # Highest MVCC sequence number stored in this SSTable.
       getter max_seq : UInt64
 
+      # Creates a new `TableMeta` descriptor.
       def initialize(
         @id : UInt64,
         @level : Int32,
@@ -56,14 +78,23 @@ module Lsm
       end
     end
 
+    # Complete committed database metadata snapshot persisted in a `MANIFEST-NNNNNN` file.
     struct State
       include JSON::Serializable
 
+      # Monotonic manifest generation number.
       getter manifest_number : UInt64
+
+      # Next SSTable ID to allocate on the subsequent flush or compaction.
       getter next_sst_id : UInt64
+
+      # Highest sequence number committed at the time of this manifest snapshot.
       getter last_seq : UInt64
+
+      # All live SSTables belonging to this committed database state.
       getter tables : Array(TableMeta)
 
+      # Creates a new `State` snapshot.
       def initialize(
         @manifest_number : UInt64,
         @next_sst_id : UInt64,
@@ -73,14 +104,17 @@ module Lsm
       end
     end
 
+    # Formats the manifest filename for `manifest_number` (e.g. `"MANIFEST-000001"`).
     def self.manifest_filename(manifest_number : UInt64) : String
       sprintf("%s%06d", MANIFEST_PREFIX, manifest_number)
     end
 
+    # Returns the full path to the `CURRENT` pointer file inside `dir`.
     def self.current_path(dir : String) : String
       File.join(dir, CURRENT_FILENAME)
     end
 
+    # Returns `true` if `dir` already contains a `CURRENT` manifest pointer file.
     def self.exists?(dir : String) : Bool
       File.exists?(current_path(dir))
     end

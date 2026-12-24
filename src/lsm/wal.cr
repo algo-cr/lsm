@@ -36,45 +36,84 @@ module Lsm
   # (zero-sentinel terminated), flushing dirty mapped pages with page-aligned
   # `msync(MS_SYNC)` before `fsync(2)` when durable sync is requested, and
   # cleanly truncating the file on reset (`#truncate`) and `#close`.
+  #
+  # ```
+  # wal = Lsm::WriteAheadLog.new("/tmp/example.wal", fsync: true)
+  # wal.append_put("k1".to_slice, "v1".to_slice)
+  # wal.append_delete("k2".to_slice)
+  # wal.close
+  #
+  # entries = Lsm::WriteAheadLog.replay("/tmp/example.wal")
+  # entries.size # => 2
+  # ```
   class WriteAheadLog
+    # Record operation discriminant stored in each WAL record header.
     enum Op : UInt8
-      Put         = 1
-      Delete      = 2
+      # Point key-value insertion or overwrite.
+      Put = 1
+
+      # Point key deletion (tombstone).
+      Delete = 2
+
+      # Half-open range deletion `[start_key, end_key)`.
       DeleteRange = 3
-      Batch       = 4
+
+      # Atomic encoded `WriteBatch` payload.
+      Batch = 4
     end
 
+    # Decoded WAL record returned by `WriteAheadLog.replay`.
     struct Entry
+      # Operation type of this WAL record.
       getter op : Op
+
+      # Record key (or range start key for `Op::DeleteRange`; empty for `Op::Batch`).
       getter key : Bytes
+
+      # Record value (or range end key for `Op::DeleteRange`, encoded batch for `Op::Batch`, empty for `Op::Delete`).
       getter value : Bytes
 
+      # Creates a new decoded WAL `Entry`.
       def initialize(@op : Op, @key : Bytes, @value : Bytes)
       end
 
+      # Returns `true` if this entry is a `Put` record.
       def put? : Bool
         @op.put?
       end
 
+      # Returns `true` if this entry is a `Delete` record.
       def delete? : Bool
         @op.delete?
       end
 
+      # Returns `true` if this entry is a `DeleteRange` record.
       def delete_range? : Bool
         @op.delete_range?
       end
 
+      # Returns `true` if this entry is an atomic `Batch` record.
       def batch? : Bool
         @op.batch?
       end
     end
 
-    HEADER_SIZE    =           9 # op (1) + key_len (4) + val_len (4)
-    TRAILER_SIZE   =           4 # crc32 (4)
-    MMAP_INIT_SIZE = 262_144_i64 # 256 KB initial mapping chunk
+    # Fixed byte size of a WAL record header (`op` + `key_len` + `val_len`).
+    HEADER_SIZE = 9
 
+    # Fixed byte size of the trailing IEEE CRC32 checksum on each WAL record.
+    TRAILER_SIZE = 4
+
+    # :nodoc:
+    MMAP_INIT_SIZE = 262_144_i64
+
+    # Filesystem path of the WAL file.
     getter path : String
+
+    # Returns `true` if every append calls `msync(MS_SYNC)` and `fsync`.
     getter? fsync : Bool
+
+    # Returns `true` after `#close` has been called.
     getter? closed : Bool = false
 
     @file : File
@@ -85,6 +124,9 @@ module Lsm
     @mmap_size : Int64 = 0_i64
     @page_size : Int64 = 4096_i64
 
+    # Opens (or creates) a WAL file at `path` positioned at EOF for appending.
+    # When `fsync` is `true`, each write flushes dirty mapped pages via
+    # `msync(MS_SYNC)` and calls `fsync(2)` on the file descriptor.
     def initialize(@path : String, @fsync : Bool = false)
       parent = File.dirname(@path)
       Dir.mkdir_p(parent) unless parent.empty? || Dir.exists?(parent)
@@ -98,6 +140,7 @@ module Lsm
       {% end %}
     end
 
+    # :nodoc:
     def finalize : Nil
       unmap_only!
     end
@@ -129,7 +172,7 @@ module Lsm
       end
     end
 
-    # Unlocked append for callers (such as `Lsm::Engine`) that already hold an external lock.
+    # :nodoc:
     protected def append_unlocked(op : Op, key : Bytes, value : Bytes = Bytes.empty) : Nil
       raise Error.new("WriteAheadLog is closed") if @closed
 
@@ -235,6 +278,7 @@ module Lsm
       end
     end
 
+    # :nodoc:
     protected def truncate_unlocked : Nil
       raise Error.new("WriteAheadLog is closed") if @closed
       unless @mmap_ptr.null?
@@ -413,5 +457,6 @@ module Lsm
     end
   end
 
+  # Shorthand alias for `WriteAheadLog`.
   alias Wal = WriteAheadLog
 end
