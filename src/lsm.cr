@@ -48,5 +48,5 @@ require "./lsm/engine"
 # ```
 module Lsm
   # Current semantic version of the `lsm` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 end

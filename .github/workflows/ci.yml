@@ -3,58 +3,61 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 jobs:
   test:
-    name: "Test (${{ matrix.mode }})"
-    runs-on: ubuntu-latest
+    name: "Test & Bench (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        mode: [standard, execution_context]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
-      - name: Install native dependencies
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libzstd-dev pkg-config
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install zstd pkg-config
+          ZSTD_PREFIX="$(brew --prefix zstd)"
+          echo "PKG_CONFIG_PATH=${ZSTD_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${ZSTD_PREFIX}/lib:${LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Crystal 1.22.3
         uses: crystal-lang/install-crystal@v1
         with:
           crystal: "1.22.3"
 
-      - name: Configure git auth for algo-cr shards
-        env:
-          SHARDS_TOKEN: ${{ secrets.SHARDS_TOKEN }}
-        run: |
-          if [ -n "$SHARDS_TOKEN" ]; then
-            git config --global url."https://x-access-token:${SHARDS_TOKEN}@github.com/algo-cr/".insteadOf "https://github.com/algo-cr/"
-          fi
-
-      - name: Install dependencies
+      - name: Install shard dependencies
         run: shards install
 
       - name: Check Crystal code formatting
-        if: matrix.mode == 'standard'
+        if: matrix.os == 'ubuntu-latest'
         run: crystal tool format --check src spec bench
 
+      - name: Check Crystal API docs generation
+        if: matrix.os == 'ubuntu-latest'
+        run: crystal docs -o /tmp/docs-check && rm -rf /tmp/docs-check
+
       - name: Run crystal spec (standard)
-        if: matrix.mode == 'standard'
         run: crystal spec --verbose
 
       - name: Run crystal spec (-Dexecution_context)
-        if: matrix.mode == 'execution_context'
         run: crystal spec -Dexecution_context --verbose
 
-      - name: Run release benchmark (-Dexecution_context)
-        if: matrix.mode == 'execution_context'
-        run: crystal run --release -Dexecution_context bench/benchmark.cr
+      - name: Run release benchmark (--release --no-debug -Dexecution_context)
+        run: |
+          crystal build --release --no-debug -Dexecution_context bench/benchmark.cr -o /tmp/lsm-bench
+          /tmp/lsm-bench
