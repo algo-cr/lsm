@@ -19,7 +19,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   lsm:
     github: algo-cr/lsm
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:** `libzstd-dev` (or `zstd` on macOS via Homebrew) and `pkg-config` for Zstd SSTable block compression via `compress-cr/zstd`.

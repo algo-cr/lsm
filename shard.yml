@@ -18,10 +18,10 @@ license: MIT
 dependencies:
   bloom-filter:
     github: algo-cr/bloom-filter
-    branch: main
+    version: ~> 1.0.0
   lru-cache:
     github: algo-cr/lru-cache
-    branch: main
+    version: ~> 1.0.0
   zstd:
     github: compress-cr/zstd
-    branch: main
+    version: ~> 1.0.0
